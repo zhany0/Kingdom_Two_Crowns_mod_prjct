@@ -22,6 +22,7 @@
 | `ModWindowBehaviour.cs`  | 设置窗口 UI 与开关状态，**不含具体业务逻辑**；开关变化后调用 `MapOverlayBehaviour.RequestHeavyRefresh()` |
 
 新增功能流程：设置窗口加开关（静态字段 + `ConfigEntry` + 行号/内容高度）→ 显示或功能文件读该静态字段。
+**注意：新增设置项/开关必须先经用户同意（见第 8 节第 5 条），不要自行往设置界面加东西。**
 
 ## 3. 已确认的游戏接口与字段
 
@@ -113,7 +114,7 @@
    状态机 `Worker+<>c__DisplayClass111_0::<Behaviour>b__0` 优先级：Inert64>Grabbed32>Stationary2048>PlayerControl512>GoToEmbarkable1024>InFormation256>**Flee8**>GrabTool128>**Work2**>Shelter1>CheckForWork4——**Flee 优先于 Work**；离开 Work 的转移回调 `::<Behaviour>b__2` 会先 `ResetWorkState(true)`（`_currentWork` 搬回 `_queuedWork` 并 `Kingdom.ReassignWork`）再 `SetCurrentWork(null)`，所以让 ShouldFlee 返回真即可干净卸活，无需手动处理工作状态。
    **两个原生坑（本次修复的原因）**：①`ShouldFlee` 开头有“**手上有活（`_currentWork`/`_queuedWork` 非空未完成）就返回 false**”的闸门——开工的工人敌人逼近也不避怪、继续朝工作点走（“避怪时先向工作地点跑”）；②敌人探测靠单位自带 `Scanner`（`Worker._enemyScanner`+176、`Archer._enemyScanner`+392），`Awake` 时用 `LayerMask("Enemies")` 构造，**前向探测半径是硬编码常量 6.0**、后向 `rangeBehind` 生成时读一次（Worker 读 fleeRangeOutsideKingdom、Archer 读 shootRange）——fleeRange 写得再大，超出 ~6 的敌人也探测不到（“避怪距离不对”）。
    **MOD 修法**：`RefreshFleeEnemies`（`FleeEnemyScanInterval` 0.3s，走重型槽位）用 `EnemyManager.AllEnemies` 自行扫描并缓存危险敌人 X（过滤 `IsDespawning`/`shouldRetreat`/`loot!=null`/已死/`QuestStructure`/`SerpentWeakPoint`；GreedGolem 继承 Workable 不是 Enemy，天然不在列表）；`WorkerForceFleePatch`/`ArcherForceFleePatch` 是 `ShouldFlee` 的 Postfix，用 `ForceFleeIfThreatened`（`ComputeFleeRange` 现算阈值 + 缓存表最近敌人 X 轴距离）强制返回真。热路径只做浮点比较，不遍历敌人。
-   **避怪粘滞（防“避怪过程中间断性外出工作”）**：`WorkerForceFleePatch` 里若该单位所在侧仍有进攻怪物（`HasEnemyOnSide`：缓存敌人与单位同侧，分界=主城 x），一旦本帧触发避怪（原生或强制）就把 `GetInstanceID()` 记入 `_stickyFleeWorkers`，此后该侧怪物清零前 ShouldFlee 恒真——状态机 Flee(8) 优先于 Work(2)，工人一直保持 Flee 态不再外出；**粘滞只对城墙外单位生效**（`fleeRange > 0`）：回到城墙内后解除粘滞，退化为游戏原生驻守行为（原生墙内按 fleeRange=6 近距离避险），避免墙内持续 Flee 跑向另一侧（Flee 落点由 `_targetSide` 决定，与当前所在侧不一致时会在墙内穿城跑）；该侧敌人清零（危险缓存 0.3s 内更新）后懒移除标记恢复工作；换岛时整集合清空。**弓箭手（`ArcherForceFleePatch` + `_stickyFleeArchers`）采用完全相同的粘滞逻辑**。
+   **工人回城驻守（替代旧的 `_stickyFleeWorkers`）**：`_shelterWorkers`（键=实例 ID，值含 `Worker/Side/StationX/UsedWall/WorkPaused/HandedOver`）纳入**墙外**触发动态避怪的工人——有工作的 `WorkPaused=true`（`ResetWorkState` Prefix 只把 `_currentWork` 挪进 `_queuedWork`，不 CancelWork/Reassign），没工作的也统一驻守，避免原生 Flee 落点跑到另一侧。**已回城驻守的工人继续由本系统维持（`HandedOver` 后移动交原生）；除此之外不在补丁里写任何“墙内特殊分支”**：墙内时 `ComputeFleeRange` 返回 0，强制避怪自然不生效，`ShouldFlee` 的结果保持原生。**驻守侧=工人当前坐标所在侧**（不要用 `_targetSide`：与当前位置不一致时会一路跨到另一侧）。逐帧 `UpdateShelterWorkers` 在进城前把 Mover 目标钉在驻守点并用 `runSpeed`；**到达按城墙计算的驻守点、进入已完成城墙内侧、或该侧城墙被摧毁后（且 `_targetSide == 驻守侧`），置 `HandedOver` 把移动/站位完全交还游戏原生 `Flee/Shelter`（原生按 `GetBorderSideIntact` 重算落点，墙被打掉后仍继续避怪）；目标侧不一致的则退回主城参照继续由 MOD 控制，避免原生跨侧。MOD 只在敌人清零前继续强制 Flee 并保持工作暂停**；仅 `_targetSide == 驻守侧` 时才把状态选择器结果改成原生 `Shelter(1)`，否则走原生 Flee。驻守点：有已完成城墙=该侧外墙沿向内 6~9 格；没墙=以主城为参照留在本侧靠主城 6~9 格（不跨侧）；并钳制“不许向墙外移动”。**回城波** `ShouldJoinShelter`：取同侧驻守工人中最靠内的 X 为分界线（右=min、左=max），更靠外者立即回城。该侧敌人清零后移除状态，有工作的从 `_queuedWork` 恢复。`IsShelterWorker` 让驻守工人 `IsAvailable=false` 且 `RebalanceQueuedWork` 跳过，防止暂停工作被抢。**弓箭手（`_stickyFleeArchers`）**：**只排除箭塔守卫槽**（`IsTowerGuardSlot`：优先 `GuardSlot.useOccupyTowerDistance`，否则看 `parentSyncerRef.GetGO` 父级是否有 `Tower` 组件；结果按槽实例 ID 缓存、换岛清空），塔上弓箭手清粘滞并直接返回、完全原生，避免“在塔上跑在空中”；**城墙守卫槽弓手不排除，继续走 MOD 动态避怪**；离开箭塔变回普通弓箭手后自动恢复 MOD 干预。墙内 `ComputeFleeRange` 为 0 时强制与粘滞自然不生效；只有墙外（`fleeRange > 0`）才记录粘滞。
    调试竖线已按用户要求**整体删除**（调试内容，代码不含调试线）。
 
 7. **钱袋与国库共通**：真实国库账本是 `Banker._stashedCoins`（存档走 `BankerData.stashedCoins`）；
@@ -178,6 +179,12 @@
     `CursorSystemUpdatePatch`（`CursorSystem.Update` Postfix）：游玩态游戏会隐藏系统光标，MOD 覆盖层需要常显，因此在其 Update 之后补写 `Cursor.visible=true` / `lockState=None`，保证同一帧内 MOD 是最后写入者（在 OnGUI 里写 Cursor 属 IMGUI 阶段，会频闪）。
     `PlayerReceiveInputPatch`（`Player.IControllable_ReceiveInput` Prefix）：MOD 窗口打开期间返回 false，屏蔽移动/坐骑技能/支付等全部玩家交互，关闭后自动恢复。
     `TextGeneratorValidatedSettingsPatch`（`TextGenerator.ValidatedSettings` Prefix）：IL2CPP 下 IMGUI 动态字体 `fontSize==0` 时无法生成顶点（中文空白），此时用字体默认字号兜底并重置 `fontStyle`。
+19. **「跑动时每秒一顿、近景/角色在地面上一同抖动、远景视差平滑」= 游戏自身在 235FPS 下的 GC 抖动，不是 MOD 功能引起的**（2026-11-21 实测结论）：
+    - 用户机器上游戏跑在 **~235 FPS**（平均帧 4.2ms，240Hz 显示器）。用临时帧耗时/托管堆探针（已删除）测得：**游戏 LateUpdate 阶段每帧分配 70~90KB**（74/78/86KB 三档），即 ≈18MB/s 垃圾 → **约每秒一次 GC → 每次停顿 13~17ms（240FPS 下等于冻结 3~4 帧）**；MOD 侧同期只有地图标记 6.4KB/帧 + 文本面板 1KB/帧。
+    - 现象解释：相机/世界内容是 1:1 随视角移动，所以顿一下看得出来；远景是 `Parallax2D` 视差层（`position = camX*(1-ratio)`，在 `Camera.onPreCull` 里按相机定位），只跟随 `ratio` 比例移动，同样的顿挫几乎看不到 → 「前景卡顿、背景不卡顿」。
+    - **与「增加奔跑速度」无关**（用户关掉开关仍然卡），也与帧率平滑/相机跟随无关：`off = 玩家X - 相机X` 在整段跑动里只在 ±1.8 之间平滑变化（逐帧变化 ≤0.07），相机自身没有跳变。
+    - 模组侧可做的只有「少产生自己的垃圾」：IMGUI 逐帧传 `string` 会做托管→IL2CPP 字符串封送，已改为缓存 `GUIContent`（`MapOverlayBehaviour.Content/SetContentText`，面板文本用固定实例按需改 `text`）。
+    - **限帧方案已实测否决（2026-11-21）**：写死 60FPS（`QualitySettings.vSyncCount=0` + `Application.targetFrameRate=60`）后用户反馈「每帧都在卡、不够流畅」——240Hz 屏上 60FPS 每帧世界要跳 ~3px（原生 235FPS 时约 0.7px/帧），观感远不如原生高帧率 + 每秒一次 GC 停顿。已回退，**不要再主动给游戏限帧**（也不要做成设置项）。若还要继续优化，方向只能是减少游戏自身每帧的分配（Update/LateUpdate 阶段 ~76KB/帧，来源未定位），不要动帧率。
 
 ## 5. 未知字段/方法怎么查（逆向工具链）
 
@@ -287,6 +294,7 @@ csproj 需引用：`Cpp2IL.Core`、`LibCpp2IL`、`AssetRipper.Primitives`、`Ass
 2. **删除临时搭建的逆向工具**：`%TEMP%\cpp2ilprobe`、`%TEMP%\cecildump`、`%TEMP%\probe*.txt`、`%TEMP%\cecil_out.txt` 等，不在工程内留反编译工具或产物。
 3. 设置窗口只做 UI 与开关状态；业务逻辑放对应功能文件，显示逻辑放 `MapOverlayBehaviour.cs`。
 4. 编译后必须确认已部署到游戏插件目录，再请用户进游戏验证并核对 `Player.log`。
+5. **未经用户明确要求，不得在 MOD 设置界面新增任何开关/行/分页**（用户 2026-11-21 明确要求）。诊断/性能类内容不要做成 UI 开关；确需改动设置界面前先征求同意，说明加在哪一页、默认值是什么。
 
 ## 9. 工人避险与工作分配（已确认）
 
@@ -294,3 +302,23 @@ csproj 需引用：`Cpp2IL.Core`、`LibCpp2IL`、`AssetRipper.Primitives`、`Ass
 - 工作分配链路：`Kingdom.ReassignWork → Kingdom+ActorTracker<Workable,Worker>::Reassign → JobAssigner.Compute`。尚未开工的工作保存在工人 `_queuedWork`，开工时由 `SetCurrentWork` 转成 `_currentWork`。
 - 就近改派只能动 `_queuedWork`（未开工），用游戏接口 `Workable.CancelWork(worker)` + `Worker.AssignJob(job)` 完成转移；不要直接改 `_currentWork` 打断正在进行的活。
 
+## 10. 性能约定（热路径写法，2026-11-21 全项目优化后确定）
+
+1. **IMGUI 纯色绘制一律 `GUI.DrawTexture(rect, tex)`**，不要 `GUI.Box(rect, GUIContent.none, solidStyle)`：地图上每帧有几十个标记点/竖线/悬浮条，`GUIStyle.Draw` 的逐次内部开销明显更大。对应的 1×1 纯色贴图（`_tex*`）在 `Awake` 里用 `MakeSolidTexture` 建一次即可；不再保留纯色 GUIStyle。
+2. **IMGUI 文本一律传缓存的 `GUIContent`**（`MapOverlayBehaviour.Content(text)` 走固定文案缓存，动态数字用固定实例 + `SetContentText` 仅在字符串变化时改 `text`）。逐帧传 `string` 会做托管→IL2CPP 封送，是覆盖层垃圾的主要来源。
+3. **`ShouldFlee` 补丁是全项目最热路径**（每帧每个工人/弓箭手都会执行）：
+   - 第一行必须是 `if (!FeatureBehaviour.HasDangerousEnemies) return;`（缓存表为空时整段跳过）；
+   - 取王国用每帧缓存的 `FeatureBehaviour.CachedKingdom`（在 `FeatureBehaviour.Update` 开头刷新），不要在补丁里再读 `Managers.Inst`/`kingdom`；
+   - 侧别 `AttackSideFromX` 只算一次，传给 `ComputeFleeRange(kingdom, x, side)` 重载，不要让它内部重复算；
+   - 弓箭手粘滞集合在 `RefreshFleeEnemies` 里“敌人清零”时统一清空，不要在热路径里逐个清理。
+4. **按键捕获**用预建的 `KeyCode` 表（`HotkeyBindings.EnsureKeyCodeTable`）：原来每帧 `Enum.GetValues` + 每个键 `ToString()`，在捕获界面里每秒产生上千垃圾。
+5. **`TextGeneratorValidatedSettingsPatch` 先判 `settings.fontSize != 0` 走快路径**，不要先去读 `settings.font` 的 IL2CPP 属性——该补丁对游戏与 MOD 的每次文本生成都会执行。
+6. **墙体半宽不要做实例缓存**：城墙升级可能替换子物体上的碰撞体，而半宽参与守墙/避怪判定（游戏性关键路径），`GetComponentInChildren<Collider2D>()` 每 0.5s 十几面墙的开销远小于缓存不准的代价。
+7. 长时间存档下会累积的“还原用”字典要有上限：`_savedGuardDepth`（>2048 清空）、`_savedKnightRank`（>512 清空）；`_hoverAnim`（>512 清空）、`_contentCache`（>256 清空）同理。
+8. 新增周期任务必须沿用 `FeatureBehaviour.TryReserveHeavySlot()` 的“本帧唯一重型槽位”，并且只在对应显示开关打开时才算数据/画东西。
+9. **游戏本体那 76KB/帧 的构成（2026-11-21 Cpp2IL 静态扫描结论）**：全游戏只有 **371 个** `Update`/`LateUpdate`/`FixedUpdate` 方法，其中 36 个含对象/数组分配；76KB/帧 是**散在约 200 个组件里的每帧小分配**（Rewired 输入系统 5~7 处、`UnityEngine.UI.ScrollRect.LateUpdate` 4 处，以及 `InfoText`/`StateMachine`/`Ballista`/`Kingdom`/`Director`/`Portal`/`RollableOilBarrel`/`PositionSync`/`PopulationController` 等各 1~2 处）。→ **不能靠“任务错峰”解决**（错峰只能摊平尖峰，摊不开持续流）。
+10. **正确方向是 GC 错峰（已实现）**：运行时本身带增量回收（`GameAssembly.dll` 里有 `il2cpp_gc_collect_a_little` / `il2cpp_gc_set_mode` / `il2cpp_gc_is_incremental`）。`FeatureBehaviour.InitIncrementalGc` 在启动时把 `UnityEngine.Scripting.GarbageCollector.GCMode` 切到 `Manual`，`Update` 每帧调 `CollectIncremental(GcSliceNanoseconds=250000)` 推进 0.25ms 时间片，把一次 10~17ms 的整堆回收摊到几十帧。**看门狗**：超过 10 秒宽限期后若堆占用比启用时多 256MB，判定该运行时增量回收没真正推进，立即改回 `Mode.Enabled`（等价于从未启用），防止堆膨胀。改这块时不要删看门狗。
+11. **不要用 `Mover.SetGoal(x, speed)`**：它返回 `Wait`，每次调用都会在游戏里新建一个 Haglet/Wait 对象；只想设目标时用 `void SetGoalNoHaglet(x, speed)`（回城驻守的 SetGoal 已全部替换）。
+12. **IMGUI 只能用游戏构建里实际存在的那几个重载（血泪教训，2026-11-21）**：把纯色块从 `GUI.Box(rect, GUIContent.none, style)` 换成 `GUI.DrawTexture(rect, tex)`、把文本从 `GUI.Label(rect, string, style)` 换成 `GUI.Label(rect, GUIContent, style)` 后，`OnGUI` 每帧抛
+    `System.NotSupportedException: Method unstripping failed`（Il2CppInterop 无法为被裁剪的原生方法生成实现），**整个覆盖层与所有新增显示全部消失**。BepInEx 日志里会有 `Exception in IL2CPP-to-Managed trampoline` + `at BetterKingdom.MapOverlayBehaviour.OnGUI()`。
+    → 覆盖层绘制保持：纯色块用 `GUI.Box(rect, GUIContent.none, 纯色GUIStyle)`，文本用 `GUI.Label(rect, string, GUIStyle)`；**不要**换成 `GUI.DrawTexture` / `GUIContent` 重载。同理，任何"没被游戏自己调用过"的 Unity API 重载都有被裁剪的风险，换 API 前先想清楚回滚方式。

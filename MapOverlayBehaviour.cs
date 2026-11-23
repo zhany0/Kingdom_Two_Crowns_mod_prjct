@@ -32,9 +32,11 @@ namespace BetterKingdom
         private const float OilSourceScanInterval = 5f;   // 火油桶：运送中桶的来源（工坊）重扫间隔，计数本身跟随中频刷新
         private const float CaveScanRetryInterval = 2.5f;  // 洞窟坐标未采到前的快速重扫间隔（洞窟对象可能晚于边界创建）
         private const int CaveScanMaxRetries = 8;    // 快速重扫次数上限（用尽后本岛不再扫描）
-        private const int PortScanMaxRetries = 8;    // 港口对象未采到时的重试次数上限（对象通常随关卡加载即存在）
+        private const float PortScanRetryInterval = 15f;  // 港口未采到时的重扫间隔（持续重试，避免首次加载时漏掉后永久缺失）
         private const float FarmScanInterval = 20f;  // 农田引用重建间隔（静态关卡对象，全场景扫描不宜过密）
         private const float HouseScanInterval = 20f; // 民房（重建难民营）全场景扫描间隔
+        private const float OptionalScanRetryInterval = 5f;  // 雕像/宝箱/坐骑/科技点首次扫不到时的重试间隔
+        private const int OptionalScanMaxRetries = 12;       // 上述一次性扫描的重试次数上限（约 60 秒，覆盖关卡加载较慢的情况）
         private const float WallSiteRescanInterval = 30f;  // 城墙建造位候选列表重建间隔
         private const float DotRadius = 7f;
         private const int EnemySideHysteresis = 2;         // 侧别切换滞回（多数侧需多出该数量才切换）
@@ -47,9 +49,15 @@ namespace BetterKingdom
         private GUIStyle _styleYellow, _stylePlayer, _stylePortal, _styleWall, _styleTower, _styleEnemy, _styleCastle;
         private GUIStyle _styleLabel, _styleInfo, _styleJob;
 
+        private float _boatX;
+        private bool _hasBoat;
+
         //   缓存坐标  
         private readonly List<float> _portalX = new();
         private readonly List<float> _caveX = new();
+        private readonly List<BombablePortal> _caveSources = new();   // 洞窟原始对象（用于判断是否已被炸毁）
+        private readonly List<bool> _caveDestroyed = new();          // 与 _caveX 对应：是否已废弃
+        private readonly List<MapMarker> _caveMarkers = new();       // 地图上的洞窟标记（洞窟/废弃洞窟）
         private readonly List<float> _wallX = new();
 
         /// <summary>地图点标记（含坐标与状态标签，支持施工中/建造位等动态文本）。</summary>
@@ -63,15 +71,19 @@ namespace BetterKingdom
         private readonly List<MapMarker> _mountMarkers = new();
         private readonly List<MapMarker> _chestMarkers = new();
         private readonly List<MapMarker> _techMarkers = new();
+        private readonly List<MapMarker> _farmlandMarkers = new();  // 已建成农田标记（来自 Kingdom.Farmlands）
         private readonly List<MapMarker> _portMarkers = new();   // 港口（破损船/摇铃/离岛出发处）
         private bool _portsScanned;                              // 港口在本岛是否已采集到
-        private int _portRetryScans;                             // 港口未找到时的重试计数
+        private float _nextPortScan;                             // 港口未找到时的下一次重扫时刻
+        // 一次性可选标记的“首次扫不到就重试”状态（设置持久化开启时，关卡对象可能晚于首轮刷新出现）
+        private float _nextStatueScan, _nextChestScan, _nextMountScan, _nextTechScan;
+        private int _statueScanRetries, _chestScanRetries, _mountScanRetries, _techScanRetries;
         // 双向传送门成对连线（A/B 为两端世界X；Level 为引导线分层，避免多组连线在同一高度重合）
         private struct TeleLink { public float A; public float B; public int Level; }
         private readonly List<float> _teleporterX = new();
         private readonly List<TeleLink> _teleLinks = new();
-        private Texture2D _texCamp, _texStatue, _texMount, _texChest, _texTech, _texTeleporter, _texTeleLink, _texPort;
-        private GUIStyle _styleCamp, _styleStatue, _styleMount, _styleChest, _styleTech, _styleTeleporter, _styleTeleLink, _stylePort;
+        private Texture2D _texCamp, _texStatue, _texMount, _texChest, _texTech, _texTeleporter, _texTeleLink, _texPort, _texFarmland, _texBoat;
+        private GUIStyle _styleCamp, _styleStatue, _styleMount, _styleChest, _styleTech, _styleTeleporter, _styleTeleLink, _stylePort, _styleFarmland, _styleBoat;
 
         // 世界空间悬浮条（怪物血条/作物生长进度）
         private Texture2D _texBarBg, _texHpFill, _texCropFill;
@@ -121,9 +133,11 @@ namespace BetterKingdom
         // 城墙/箭塔集合拷贝缓冲（复用，避免每 3 秒分配 IL2CPP 数组）
         private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Wall> _wallScanBuffer;
         private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Tower> _towerScanBuffer;
+        private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Farmhouse> _farmhouseMarkerBuffer;  // 已建成农田小屋集合拷贝缓冲
         private float _nextLightRefresh, _nextMediumRefresh, _nextHeavyRefresh;
         // 全场景扫描（FindObjectsByType）彼此错峰：集中在一帧执行会形成帧尖峰
         private float _nextCaveScan, _nextFarmScan, _nextHouseScan;
+        private bool _lastShowCropProgress;   // 作物进度开关上次状态（重新打开时立即重建农田引用）
         // 火油桶统计：投石车/工坊对象低频缓存（不再每次刷新都全场景扫描），
         // 运送中的桶从工坊的 _activeBarrels 读取，因此计数可以跟职业/金币同频刷新
         private readonly List<Catapult> _oilCatapults = new();
@@ -144,6 +158,17 @@ namespace BetterKingdom
 
         //   面板缓存字符串（仅中频刷新时重建，消除每次 Repaint 的字符串格式化分配）  
         private string _strTime, _strCoins, _strSeason;
+        // 显示字符串只在数值真正变化时重建：中频 7Hz 每帧重新插值会产生大量临时字符串，
+        // 累积后触发引擎整堆 GC，表现为“MOD 任务很快但游戏偶尔卡一下”。
+        private int _lastTimeMinutes = int.MinValue;
+        private bool _lastHasCoins;
+        private int _lastPurseCoins = int.MinValue, _lastTreasuryCoins = int.MinValue;
+        private bool _lastHasSeason;
+        private int _lastSeason = int.MinValue, _lastSeasonDay = int.MinValue;
+        private int _lastJobArchers = int.MinValue, _lastJobSquad = int.MinValue, _lastJobKnights = int.MinValue;
+        private int _lastJobAdvanced = int.MinValue, _lastJobPikemen = int.MinValue, _lastJobFarmers = int.MinValue;
+        private int _lastJobWorkers = int.MinValue, _lastJobBerserkers = int.MinValue, _lastJobJobless = int.MinValue;
+        private int _lastJobOilLeft = int.MinValue, _lastJobOilRight = int.MinValue;
         private string _strHint;   // 屏幕提示文字（仅在进入游戏/修改快捷键后重建一次，其余时间静态复用）
         private static bool _hintDirty = true;   // 快捷键变化时置脏，下次绘制重建提示文字
 
@@ -220,10 +245,15 @@ namespace BetterKingdom
             _texTeleporter = MakeSolidTexture(new Color(0.42f, 0.6f, 0.95f, 1f));   // 自建传送门：偏蓝的灰蓝
             _texTeleLink = MakeSolidTexture(new Color(0.5f, 0.68f, 1f, 1f));       // 双向传送门连线：与传送门相近、略亮
             _texPort = MakeSolidTexture(new Color(0.2f, 0.85f, 0.9f, 1f));         // 港口：青色（区别于传送门的蓝）
+            _texFarmland = MakeSolidTexture(new Color(0.82f, 0.95f, 0.35f, 1f));  // 已建成农田：黄绿（区别于坐骑深绿与作物绿）
+            _texBoat = MakeSolidTexture(Color.white);                               // 船位置：白色竖线
             _texBarBg = MakeSolidTexture(new Color(0f, 0f, 0f, 0.65f));       // 悬浮条底：半透明黑
             _texHpFill = MakeSolidTexture(new Color(0.85f, 0.15f, 0.2f, 1f)); // 怪物血条：红
             _texCropFill = MakeSolidTexture(new Color(0.35f, 0.85f, 0.3f, 1f)); // 作物进度：绿
 
+            // 注意：纯色块用 GUI.Box + 纯色 GUIStyle 绘制，不要换成 GUI.DrawTexture——
+            // 该重载在游戏里被裁剪（stripped），运行时调用会抛 NotSupportedException: Method unstripping failed，
+            // 整个 OnGUI 每帧中断，表现为覆盖层与所有新增显示全部消失。
             _styleYellow = MakeSolidStyle(_texYellow);
             _stylePlayer = MakeSolidStyle(_texPlayer);
             _stylePortal = MakeSolidStyle(_texPortal);
@@ -239,6 +269,8 @@ namespace BetterKingdom
             _styleTeleporter = MakeSolidStyle(_texTeleporter);
             _styleTeleLink = MakeSolidStyle(_texTeleLink);
             _stylePort = MakeSolidStyle(_texPort);
+            _styleFarmland = MakeSolidStyle(_texFarmland);
+            _styleBoat = MakeSolidStyle(_texBoat);
             _styleBarBg = MakeSolidStyle(_texBarBg);
             _styleHpFill = MakeSolidStyle(_texHpFill);
             _styleCropFill = MakeSolidStyle(_texCropFill);
@@ -253,6 +285,8 @@ namespace BetterKingdom
             _nextFarmScan = Time.unscaledTime + 1f;
         }
 
+        private static GUIStyle MakeSolidStyle(Texture2D tex) => new() { normal = { background = tex } };
+
         private static Texture2D MakeSolidTexture(Color color)
         {
             var tex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
@@ -261,8 +295,6 @@ namespace BetterKingdom
             tex.hideFlags = HideFlags.HideAndDontSave;
             return tex;
         }
-
-        private static GUIStyle MakeSolidStyle(Texture2D tex) => new() { normal = { background = tex } };
 
         private void Update()
         {
@@ -279,44 +311,66 @@ namespace BetterKingdom
 
             // 玩家位置每帧刷新：小地图上的玩家点必须紧跟角色移动，10Hz 会明显看到跳动；
             // 这里只读一次玩家引用与 transform，开销极小，其余轻刷新仍按 10Hz 跑
-            RefreshPlayerX();
+            if (ModWindowBehaviour.ShowMap) RefreshPlayerX();
+            else _hasPlayer = false;
 
             float now = Time.unscaledTime;
 
             // 全场景扫描彼此错峰，并与功能组件的周期任务共用同一个“本帧唯一重型槽位”：
             // FindObjectsByType 会遍历整个场景，集中执行会形成帧尖峰；抢不到槽位的任务顺延一帧再跑
             // 洞窟坐标本岛只采集一次：未采到前按快速重试节奏重扫，采到（或重试用尽）后彻底停止
-            if (!_caveScanned && now >= _nextCaveScan && FeatureBehaviour.TryReserveHeavySlot())
+            if (ModWindowBehaviour.ShowMap && !_caveScanned && now >= _nextCaveScan && FeatureBehaviour.TryReserveHeavySlot())
             {
                 _nextCaveScan = now + CaveScanRetryInterval;
+                long mark = ModPerf.Mark();
                 RefreshCavePositions();
+                ModPerf.End("洞窟扫描", mark);
             }
+            // 作物进度开关重新打开时立即重建农田引用，避免最多 20 秒的空白
+            if (ModWindowBehaviour.ShowCropProgress && !_lastShowCropProgress) _nextFarmScan = 0f;
+            _lastShowCropProgress = ModWindowBehaviour.ShowCropProgress;
             if (now >= _nextFarmScan && FeatureBehaviour.TryReserveHeavySlot())
             {
                 _nextFarmScan = now + FarmScanInterval;
+                long mark = ModPerf.Mark();
                 RefreshFarmlandRefs();
+                ModPerf.End("农田扫描", mark);
             }
             // 民房（难民营被毁后重建的形态）需要全场景扫描，单独低频执行，不并入 3 秒重刷新
-            if (now >= _nextHouseScan && FeatureBehaviour.TryReserveHeavySlot())
+            if (ModWindowBehaviour.ShowMap && ModWindowBehaviour.ShowAllCamps && now >= _nextHouseScan && FeatureBehaviour.TryReserveHeavySlot())
             {
                 _nextHouseScan = now + HouseScanInterval;
+                long mark = ModPerf.Mark();
                 RefreshHouseMarkers();
+                ModPerf.End("民房扫描", mark);
             }
 
             if (now >= _nextLightRefresh)
             {
                 _nextLightRefresh = now + LightRefreshInterval;
+                long mark = ModPerf.Mark();
                 RefreshLightData();
+                ModPerf.End("地图轻刷新", mark);
             }
             if (now >= _nextMediumRefresh && FeatureBehaviour.TryReserveHeavySlot())
             {
                 _nextMediumRefresh = now + MediumRefreshInterval;
+                long mark = ModPerf.Mark();
                 RefreshMediumData();
+                ModPerf.End("地图中刷新", mark);
             }
-            if (now >= _nextHeavyRefresh && FeatureBehaviour.TryReserveHeavySlot())
+            // 地图总开关关闭时不重建任何地图标记：避免子选项忘记关闭时仍周期性扫描场景/集合，
+            // 这也是“关掉大部分显示后仍偶发卡顿”的一个来源。信息面板仍需要 _hasData 才绘制。
+            if (!ModWindowBehaviour.ShowMap)
+            {
+                _hasData = true;
+            }
+            else if (now >= _nextHeavyRefresh && FeatureBehaviour.TryReserveHeavySlot())
             {
                 _nextHeavyRefresh = now + HeavyRefreshInterval;
+                long mark = ModPerf.Mark();
                 RefreshHeavyData();
+                ModPerf.End("地图重刷新", mark);
             }
         }
 
@@ -338,6 +392,8 @@ namespace BetterKingdom
             DestroyImmediate(_texTeleporter);
             DestroyImmediate(_texTeleLink);
             DestroyImmediate(_texPort);
+            DestroyImmediate(_texFarmland);
+            DestroyImmediate(_texBoat);
             DestroyImmediate(_texBarBg);
             DestroyImmediate(_texHpFill);
             DestroyImmediate(_texCropFill);
@@ -345,6 +401,9 @@ namespace BetterKingdom
 
         /// <summary>当前实例（供模组窗口等功能开关变化时通知刷新）。</summary>
         public static MapOverlayBehaviour Instance { get; private set; }
+
+        /// <summary>地图覆盖层当前是否处于可绘制状态（供性能日志判断卡顿发生在覆盖层开启期间）。</summary>
+        internal static bool IsOverlayVisibleNow => Instance != null && Instance._overlayVisible;
 
         /// <summary>功能开关变化时调用：立即安排一次重刷新，使开关对地图标记即时生效。</summary>
         public static void RequestHeavyRefresh()
@@ -385,7 +444,8 @@ namespace BetterKingdom
                 if (kingdom == null) return;
 
                 // 怪物竖线与怪物血条：两个开关都关闭时完全不必遍历敌人（关闭瞬间清空一次残留）
-                if (ModWindowBehaviour.ShowMapEnemies || ModWindowBehaviour.ShowGreedHealth)
+                bool wantEnemyLines = ModWindowBehaviour.ShowMap && ModWindowBehaviour.ShowMapEnemies;
+                if (wantEnemyLines || ModWindowBehaviour.ShowGreedHealth)
                 {
                     _enemyScanActive = true;
                     RefreshEnemyLines(managers, kingdom);
@@ -399,6 +459,30 @@ namespace BetterKingdom
 
                 // 作物生长进度（引用中频缓存，这里只读进度值）
                 RefreshCropBars();
+                // 船位置：轻刷新即可，航行时白色竖线跟随移动
+                RefreshBoatPosition(kingdom);
+            }
+            catch { }
+        }
+
+        /// <summary>刷新当前船的位置：优先 Kingdom.boat，船靠岸后回退到码头的 BoatSailPosition._boat。</summary>
+        private void RefreshBoatPosition(Kingdom kingdom)
+        {
+            _hasBoat = false;
+            if (!ModWindowBehaviour.ShowBoat || kingdom == null) return;
+            try
+            {
+                Boat boat = kingdom.boat;
+                if (boat == null)
+                {
+                    BoatSailPosition sail = kingdom.boatSailPosition;
+                    if (sail != null) boat = sail._boat;
+                }
+                if (boat != null && TryGetX(boat, out float x))
+                {
+                    _boatX = x;
+                    _hasBoat = true;
+                }
             }
             catch { }
         }
@@ -553,22 +637,112 @@ namespace BetterKingdom
             catch { }
         }
 
-        /// <summary>重建面板显示字符串与职业统计行，仅在中频刷新时执行。</summary>
+        /// <summary>重建面板显示字符串与职业统计行，仅在中频刷新时执行；数值未变时完全跳过，避免持续产生临时字符串。</summary>
         private void RebuildDisplayStrings()
         {
-            _strTime = _gameTime >= 0f ? $"时间: {GameTimeTo24H(_gameTime)}" : null;
-            _strCoins = _hasCoins ? $"钱袋: {_purseCoins}  国库: {_treasuryCoins}" : null;
-            if (_hasSeason)
-                _strSeason = $"{SeasonName(_season)}：第{_seasonDay}天";
+            // 时间/季节：开关关闭时不生成字符串；开启时只在显示分钟变化时重建
+            if (ModWindowBehaviour.ShowTimeSeason)
+            {
+                if (_gameTime >= 0f)
+                {
+                    int minutes = (int)(_gameTime * 60f);
+                    if (_strTime == null || minutes != _lastTimeMinutes)
+                    {
+                        _lastTimeMinutes = minutes;
+                        _strTime = $"时间: {GameTimeTo24H(_gameTime)}";
+                    }
+                }
+                else if (_strTime != null)
+                {
+                    _strTime = null;
+                    _lastTimeMinutes = int.MinValue;
+                }
+
+                if (_hasSeason)
+                {
+                    int season = (int)_season;
+                    if (_strSeason == null || season != _lastSeason || _seasonDay != _lastSeasonDay)
+                    {
+                        _lastHasSeason = true;
+                        _lastSeason = season;
+                        _lastSeasonDay = _seasonDay;
+                        _strSeason = $"{SeasonName(_season)}：第{_seasonDay}天";
+                    }
+                }
+                else if (_strSeason != null || _lastHasSeason)
+                {
+                    _strSeason = null;
+                    _lastHasSeason = false;
+                }
+            }
             else
+            {
+                _strTime = null;
                 _strSeason = null;
+                _lastTimeMinutes = int.MinValue;
+                _lastHasSeason = false;
+            }
+
+            // 金币：开关关闭或数值未变时不重建
+            if (ModWindowBehaviour.ShowCoins)
+            {
+                if (_hasCoins)
+                {
+                    if (_strCoins == null || !_lastHasCoins || _purseCoins != _lastPurseCoins || _treasuryCoins != _lastTreasuryCoins)
+                    {
+                        _lastHasCoins = true;
+                        _lastPurseCoins = _purseCoins;
+                        _lastTreasuryCoins = _treasuryCoins;
+                        _strCoins = $"钱袋: {_purseCoins}  国库: {_treasuryCoins}";
+                    }
+                }
+                else if (_strCoins != null || _lastHasCoins)
+                {
+                    _strCoins = null;
+                    _lastHasCoins = false;
+                }
+            }
+            else
+            {
+                _strCoins = null;
+                _lastHasCoins = false;
+            }
+
+            // 职业统计：开关关闭时不构建任何职业行；开启时数值未变也不重建
+            if (ModWindowBehaviour.ShowClassStats) RebuildJobLines();
+            else if (_jobLines.Count > 0) _jobLines.Clear();
+        }
+
+        /// <summary>职业统计行只在任一数值变化时重建（每个职业行都是一次字符串插值，中频反复重建会产生持续垃圾）。</summary>
+        private void RebuildJobLines()
+        {
+            int archers = Math.Max(0, _countArchers - _countSquadArchers);
+            int knights = Math.Max(0, _countKnights - _countKnightsAdvanced);
+            if (archers == _lastJobArchers && _countSquadArchers == _lastJobSquad
+                && knights == _lastJobKnights && _countKnightsAdvanced == _lastJobAdvanced
+                && _countPikemen == _lastJobPikemen && _countFarmers == _lastJobFarmers
+                && _countWorkers == _lastJobWorkers && _countBerserkers == _lastJobBerserkers
+                && _countJobless == _lastJobJobless && _oilLeft == _lastJobOilLeft && _oilRight == _lastJobOilRight)
+                return;
+
+            _lastJobArchers = archers;
+            _lastJobSquad = _countSquadArchers;
+            _lastJobKnights = knights;
+            _lastJobAdvanced = _countKnightsAdvanced;
+            _lastJobPikemen = _countPikemen;
+            _lastJobFarmers = _countFarmers;
+            _lastJobWorkers = _countWorkers;
+            _lastJobBerserkers = _countBerserkers;
+            _lastJobJobless = _countJobless;
+            _lastJobOilLeft = _oilLeft;
+            _lastJobOilRight = _oilRight;
 
             _jobLines.Clear();
             // 弓箭手总数中拆出骑士小队中的弓箭手，分两行显示
-            AddJobLine("弓箭手", Math.Max(0, _countArchers - _countSquadArchers));
+            AddJobLine("弓箭手", archers);
             AddJobLine("小队弓箭手", _countSquadArchers);
             // 骑士总数中拆出用剑升级过的高级骑士，分两行显示
-            AddJobLine("普通骑士", Math.Max(0, _countKnights - _countKnightsAdvanced));
+            AddJobLine("普通骑士", knights);
             AddJobLine("高级骑士", _countKnightsAdvanced);
             AddJobLine("长矛兵", _countPikemen);
             AddJobLine("农夫", _countFarmers);
@@ -815,6 +989,8 @@ namespace BetterKingdom
                             maxX = Math.Max(maxX, _caveX[i]);
                         }
                     }
+                    // 洞窟状态跟随游戏：被炸毁后标签改为“废弃洞窟”
+                    RefreshCaveMarkerStates();
                 }
                 catch { }
 
@@ -878,17 +1054,30 @@ namespace BetterKingdom
             // 洞窟：旧坐标必须立即丢弃，等本岛首次扫描重新采集
             _caveScanned = false;
             _caveX.Clear();
+            _caveSources.Clear();
+            _caveDestroyed.Clear();
+            _caveMarkers.Clear();
             _caveRetryScans = 0;
             _nextCaveScan = Time.unscaledTime;
             // 坐骑/科技：本岛重新采集一次
             _mountsScanned = false;
             _mountMarkers.Clear();
+            _mountScanRetries = 0;
+            _nextMountScan = Time.unscaledTime;
             _techScanned = false;
             _techMarkers.Clear();
             _techSources.Clear();
+            _techScanRetries = 0;
+            _nextTechScan = Time.unscaledTime;
             // 雕像/宝箱/城墙建造位：本岛重新采集一次
             _statuesScanned = false;
             _statueSources.Clear();
+            _statueScanRetries = 0;
+            _nextStatueScan = Time.unscaledTime;
+            _chestsScanned = false;
+            _chestSources.Clear();
+            _chestScanRetries = 0;
+            _nextChestScan = Time.unscaledTime;
             // 火油桶来源（投石车/工坊）：换岛后重新扫描
             _oilCatapults.Clear();
             _oilWorkshops.Clear();
@@ -901,12 +1090,14 @@ namespace BetterKingdom
             // 其余周期扫描的可选标记也清掉，避免显示上一岛的坐标
             _campMarkers.Clear();
             _houseMarkers.Clear();
+            _hasBoat = false;
             _statueMarkers.Clear();
             _chestMarkers.Clear();
+            _farmlandMarkers.Clear();
             // 港口：新岛位置不同，重新采集
             _portMarkers.Clear();
             _portsScanned = false;
-            _portRetryScans = 0;
+            _nextPortScan = Time.unscaledTime;
         }
 
         /// <summary>
@@ -993,12 +1184,19 @@ namespace BetterKingdom
         private void RefreshCavePositions()
         {
             _caveX.Clear();
+            _caveSources.Clear();
+            _caveDestroyed.Clear();
+            _caveMarkers.Clear();
             try
             {
-                var cliffs = UnityEngine.Object.FindObjectsByType<BombablePortal>(FindObjectsSortMode.None);
+                var cliffs = UnityEngine.Object.FindObjectsByType<BombablePortal>(FindObjectsInactive.Include, FindObjectsSortMode.None);
                 for (int i = 0; i < cliffs.Length; i++)
                 {
-                    if (TryGetX(cliffs[i], out float x)) _caveX.Add(x);
+                    BombablePortal cliff = cliffs[i];
+                    if (!TryGetX(cliff, out float x)) continue;
+                    _caveX.Add(x);
+                    _caveSources.Add(cliff);
+                    _caveDestroyed.Add(IsCaveDestroyed(cliff));
                 }
             }
             catch { }
@@ -1006,6 +1204,7 @@ namespace BetterKingdom
             {
                 _caveRetryScans = 0;
                 _caveScanned = true;   // 本岛已采到洞窟，之后不再扫描
+                RefreshCaveMarkerStates();
                 // 首次拿到本关卡洞窟坐标：让重刷新尽快按洞窟裁剪边界，
                 // 否则要等下一次重刷新，这段时间地图仍会把洞窟侧的空白区域画出来
                 if (!_caveTrimmed && _boundsReady) _nextHeavyRefresh = 0f;
@@ -1021,12 +1220,66 @@ namespace BetterKingdom
         }
 
         /// <summary>
+        /// 刷新洞窟标记：正常洞窟显示“洞窟”，被炸毁后显示“废弃洞窟”。
+        /// 洞窟对象本身可能保留（变成废墟），因此不能只靠对象是否销毁判断，需要读取游戏状态。
+        /// </summary>
+        private void RefreshCaveMarkerStates()
+        {
+            _caveMarkers.Clear();
+            for (int i = 0; i < _caveX.Count; i++)
+            {
+                bool destroyed = i < _caveDestroyed.Count && _caveDestroyed[i];
+                if (i < _caveSources.Count)
+                {
+                    BombablePortal portal = _caveSources[i];
+                    if (portal != null)
+                    {
+                        destroyed = IsCaveDestroyed(portal);
+                        if (i < _caveDestroyed.Count) _caveDestroyed[i] = destroyed;
+                    }
+                    else
+                    {
+                        // 已采集过的洞窟对象消失：视为被炸毁，保留原坐标显示为废弃洞窟
+                        destroyed = true;
+                        if (i < _caveDestroyed.Count) _caveDestroyed[i] = true;
+                    }
+                }
+                _caveMarkers.Add(new MapMarker { X = _caveX[i], Label = destroyed ? "废弃洞窟" : "洞窟" });
+            }
+        }
+
+        /// <summary>洞窟是否已被炸毁（优先看附着传送门是否进入 Destroyed，回退到游戏的洞窟数据）。</summary>
+        private static bool IsCaveDestroyed(BombablePortal portal)
+        {
+            if (portal == null) return false;
+            try
+            {
+                Portal attached = portal.AttachedPortal;
+                if (attached != null) return attached.state == Portal.State.Destroyed;
+            }
+            catch { }
+            try
+            {
+                Managers managers = SingletonMonoBehaviour<Managers>.Inst;
+                CaveHelper helper = managers != null ? managers.caveHelper : null;
+                if (helper != null)
+                {
+                    SidedCaveData data = helper.GetData(portal);
+                    if (data != null) return data.IsDestroyed;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
         /// 可选标记更新：难民营来自游戏维护的集合（非全场景扫描），每轮重刷新直接读取；
         /// 雕像/宝箱/坐骑/科技点为静态关卡对象，本岛只做一次全场景扫描，之后仅重读少量已缓存对象的状态；
         /// 民房（重建难民营）由 RefreshHouseMarkers 以低频独立扫描（见 Update）。
         /// </summary>
         private void ScanOptionalMarkers(Kingdom kingdom)
         {
+            float now = Time.unscaledTime;
             if (!ModWindowBehaviour.ShowAllCamps)
             {
                 _campMarkers.Clear();
@@ -1037,29 +1290,37 @@ namespace BetterKingdom
                 _statueMarkers.Clear();
                 _statueSources.Clear();
                 _statuesScanned = false;   // 关掉开关后清空，再次打开时重新采集一次
+                _statueScanRetries = 0;
+                _nextStatueScan = 0f;
             }
             if (!ModWindowBehaviour.ShowChests)
             {
                 _chestMarkers.Clear();
                 _chestSources.Clear();
                 _chestsScanned = false;    // 同上
+                _chestScanRetries = 0;
+                _nextChestScan = 0f;
             }
             if (!ModWindowBehaviour.ShowMountSpawns)
             {
                 _mountMarkers.Clear();
                 _mountsScanned = false;   // 关掉开关后清空，再次打开时重新采集一次
+                _mountScanRetries = 0;
+                _nextMountScan = 0f;
             }
             if (!ModWindowBehaviour.ShowTechPoints)
             {
                 _techMarkers.Clear();
                 _techSources.Clear();
                 _techScanned = false;     // 同上：再次打开时重新采集一次
+                _techScanRetries = 0;
+                _nextTechScan = 0f;
             }
             if (!ModWindowBehaviour.ShowPorts)
             {
                 _portMarkers.Clear();
                 _portsScanned = false;    // 再次打开时重新采集一次
-                _portRetryScans = 0;
+                _nextPortScan = 0f;
             }
 
             try
@@ -1070,8 +1331,12 @@ namespace BetterKingdom
                 {
                     if (!_statuesScanned)
                     {
-                        CollectStatueMarkers();
-                        _statuesScanned = true;
+                        if (now >= _nextStatueScan)
+                        {
+                            CollectStatueMarkers();
+                            _statuesScanned = _statueMarkers.Count > 0 || ++_statueScanRetries >= OptionalScanMaxRetries;
+                            if (!_statuesScanned) _nextStatueScan = now + OptionalScanRetryInterval;
+                        }
                     }
                     else RefreshStatueMarkerStates();
                 }
@@ -1080,39 +1345,92 @@ namespace BetterKingdom
                 {
                     if (!_chestsScanned)
                     {
-                        CollectChestMarkers();
-                        _chestsScanned = true;
+                        if (now >= _nextChestScan)
+                        {
+                            CollectChestMarkers();
+                            _chestsScanned = _chestMarkers.Count > 0 || ++_chestScanRetries >= OptionalScanMaxRetries;
+                            if (!_chestsScanned) _nextChestScan = now + OptionalScanRetryInterval;
+                        }
                     }
                     else RefreshChestMarkerStates();
                 }
 
-                // 坐骑出生点是静态关卡对象：本岛采集一次后不再扫描
-                if (ModWindowBehaviour.ShowMountSpawns && !_mountsScanned)
+                // 坐骑出生点是静态关卡对象：采集到后不再扫描；首轮为空时短间隔重试，覆盖关卡对象晚加载
+                if (ModWindowBehaviour.ShowMountSpawns && !_mountsScanned && now >= _nextMountScan)
                 {
                     _mountMarkers.Clear();
                     CollectMountMarkers();
-                    _mountsScanned = true;
+                    _mountsScanned = _mountMarkers.Count > 0 || ++_mountScanRetries >= OptionalScanMaxRetries;
+                    if (!_mountsScanned) _nextMountScan = now + OptionalScanRetryInterval;
                 }
 
-                // 科技点：本岛采集一次；解锁后由 RefreshTechMarkerStates 移除标记，不再全场景重扫
-                if (ModWindowBehaviour.ShowTechPoints && !_techScanned)
+                // 科技点：采集到后只做解锁移除；首轮为空时短间隔重试
+                if (ModWindowBehaviour.ShowTechPoints && !_techScanned && now >= _nextTechScan)
                 {
                     _techMarkers.Clear();
                     _techSources.Clear();
                     CollectTechMarkers();
-                    _techScanned = true;
+                    _techScanned = _techMarkers.Count > 0 || ++_techScanRetries >= OptionalScanMaxRetries;
+                    if (!_techScanned) _nextTechScan = now + OptionalScanRetryInterval;
                 }
 
-                // 港口（码头/摇铃/出航点）：静态关卡对象，本岛采集到一次后不再扫描；
-                // 对象可能晚于本岛加载出现，未找到时按重刷新节奏有限次重试
-                if (ModWindowBehaviour.ShowPorts && !_portsScanned && _portRetryScans < PortScanMaxRetries)
+                // 港口（码头/摇铃/出航点）：静态关卡对象，采集到一次后不再扫描；
+                // 未找到时按固定间隔持续重试（旧实现重试 8 次后永久放弃，对象晚出现时整局都看不到港口）
+                if (ModWindowBehaviour.ShowPorts && !_portsScanned && now >= _nextPortScan)
                 {
                     CollectPortMarkers();
                     if (_portMarkers.Count > 0) _portsScanned = true;
-                    else _portRetryScans++;
+                    else _nextPortScan = now + PortScanRetryInterval;
+                }
+
+                // 已建成农田：直接读游戏维护的集合（建造完成时自动加入），无需全场景扫描
+                RefreshFarmlandMarkers(kingdom);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 已建成农田标记：不读取农田格子，而是读取农田中间的建筑——
+        /// Kingdom.GetFarmHouses() 中的农田小屋（水渠改造的农田同样以 Farmhouse 表示）。
+        /// 只显示已经建成的（level > 0 或已拥有农田格子），未建造的茅屋/建造位不显示。
+        /// </summary>
+        private void RefreshFarmlandMarkers(Kingdom kingdom)
+        {
+            _farmlandMarkers.Clear();
+            if (!ModWindowBehaviour.ShowFarmlands || kingdom == null) return;
+            try
+            {
+                Il2CppSystem.Collections.Generic.HashSet<Farmhouse> houses = kingdom.GetFarmHouses();
+                if (houses == null || houses.Count <= 0) return;
+                int count = houses.Count;
+                if (_farmhouseMarkerBuffer == null || _farmhouseMarkerBuffer.Length < count)
+                    _farmhouseMarkerBuffer = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Farmhouse>(Math.Max(count, 16));
+                var arr = _farmhouseMarkerBuffer;
+                houses.CopyTo(arr, 0);
+                for (int i = 0; i < count; i++)
+                {
+                    Farmhouse house = arr[i];
+                    if (house == null || house.isStable) continue;
+                    bool built = false;
+                    try
+                    {
+                        Il2CppSystem.Collections.Generic.List<Farmland> lands = house.farmlands;
+                        built = house.level > 0 || (lands != null && lands.Count > 0);
+                    }
+                    catch { built = false; }
+                    if (!built) continue;
+                    if (TryGetX(house, out float x)) AddFarmlandMarker(x);
                 }
             }
             catch { }
+        }
+
+        /// <summary>按坐标去重添加农田标记（同一农田小屋只显示一个点）。</summary>
+        private void AddFarmlandMarker(float x)
+        {
+            for (int i = 0; i < _farmlandMarkers.Count; i++)
+                if (Math.Abs(_farmlandMarkers[i].X - x) < 1f) return;
+            _farmlandMarkers.Add(new MapMarker { X = x, Label = "农田" });
         }
 
         /// <summary>
@@ -1927,6 +2245,7 @@ namespace BetterKingdom
             // IMGUI 布局/输入事件阶段不需要绘制：只处理 Repaint，直接省掉一半以上的 OnGUI 执行与临时分配
             if (Event.current.type != EventType.Repaint) return;
 
+            long guiMark = ModPerf.Mark();
             bool isMenuOpen = _isMenuOpen;
             GUI.depth = 100;
 
@@ -1942,7 +2261,7 @@ namespace BetterKingdom
                 if (!isMenuOpen && !ModWindowBehaviour.IsOpen)
                 {
                     const float hintW = 400f;
-                    // 提示文字只在进入游戏/修改快捷键后重建一次，其余时间直接复用静态字符串
+                    // 提示文字只在进入游戏/修改快捷键后重建一次，其余时间直接复用缓存文案
                     if (_hintDirty || _strHint == null)
                     {
                         _strHint = "按 " + ModWindowBehaviour.OpenKeyDisplay + " 进入BetterKingdom MOD设置菜单";
@@ -1961,8 +2280,8 @@ namespace BetterKingdom
                     DrawDotWithLabel(_castleX, centerY, DotRadius + 1f, _styleCastle, "主城", true);
                 foreach (float x in _portalX)
                     DrawDotWithLabel(x, centerY, DotRadius - 1f, _stylePortal, "传送门");
-                foreach (float x in _caveX)
-                    DrawDotWithLabel(x, centerY, DotRadius - 1f, _stylePortal, "洞窟");
+                foreach (MapMarker m in _caveMarkers)
+                    DrawDotWithLabel(m.X, centerY, DotRadius - 1f, _stylePortal, m.Label);
                 // 双向传送门连线先画（位于标记上方），再画传送门标记
                 // 横向区间重叠的连线已分层，这里按最大层数把它们展开到不同高度
                 int maxLinkLevel = 0;
@@ -2002,10 +2321,15 @@ namespace BetterKingdom
                     DrawDotWithLabel(m.X, centerY, DotRadius - 1f, _styleChest, m.Label);
                 foreach (MapMarker m in _techMarkers)
                     DrawDotWithLabel(m.X, centerY, DotRadius - 1f, _styleTech, m.Label);
+                foreach (MapMarker m in _farmlandMarkers)
+                    DrawDotWithLabel(m.X, centerY, DotRadius - 2f, _styleFarmland, m.Label);
                 // 怪物位置紫线：独立开关控制
                 if (ModWindowBehaviour.ShowMapEnemies)
                     foreach (float x in _enemyLineX)
                         DrawEnemyLine(x, frameH);
+                // 当前船的位置：白色竖线
+                if (ModWindowBehaviour.ShowBoat && _hasBoat)
+                    DrawBoatLine(_boatX, frameH);
             }
 
             // 世界空间悬浮条：怪物血条 / 作物生长进度（独立于地图开关；暂停菜单或 MOD 窗口打开时不绘制）
@@ -2042,26 +2366,30 @@ namespace BetterKingdom
                 }
             }
 
-            // 左下角信息面板（时间+当前季节天数），字符串均为中频刷新时缓存，此处纯绘制
+            // 左下角信息面板（时间+当前季节天数+玩家速度），字符串均为中频刷新时缓存，此处纯绘制
             if (ModWindowBehaviour.ShowTimeSeason)
             {
-                int infoRows = 0;
-                if (_strTime != null) infoRows++;
-                if (_strSeason != null) infoRows++;
-                float infoPanelH = infoLineH * infoRows + 8f;
-                float infoPanelY = screenH - infoPanelH - 8f;
+                bool showTime = ModWindowBehaviour.ShowTimeSeason && _strTime != null;
+                bool showSeason = ModWindowBehaviour.ShowTimeSeason && _strSeason != null;
+                int infoRows = (showTime ? 1 : 0) + (showSeason ? 1 : 0);
+                if (infoRows > 0)
+                {
+                    float infoPanelH = infoLineH * infoRows + 8f;
+                    float infoPanelY = screenH - infoPanelH - 8f;
 
-                int infoRow = 0;
-                if (_strTime != null)
-                {
-                    GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 280f, infoLineH), _strTime, _styleInfo);
-                    infoRow++;
-                }
-                if (_strSeason != null)
-                {
-                    GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 290f, infoLineH), _strSeason, _styleInfo);
+                    int infoRow = 0;
+                    if (showTime)
+                    {
+                        GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 280f, infoLineH), _strTime, _styleInfo);
+                        infoRow++;
+                    }
+                    if (showSeason)
+                    {
+                        GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 290f, infoLineH), _strSeason, _styleInfo);
+                    }
                 }
             }
+            ModPerf.End("OnGUI", guiMark);
         }
 
         private float ToScreenX(float worldX)
@@ -2121,6 +2449,21 @@ namespace BetterKingdom
             }
         }
 
+        /// <summary>绘制当前船的位置竖线（白色，贯穿地图框高度），悬停时在线下方显示标签。</summary>
+        private void DrawBoatLine(float worldX, float frameH)
+        {
+            float sx = ToScreenX(worldX);
+            const float halfW = 1.5f;
+            GUI.Box(new Rect(sx - halfW, 3f, halfW * 2f, frameH - 6f), GUIContent.none, _styleBoat);
+
+            Vector2 mousePos = Event.current.mousePosition;
+            if (Mathf.Abs(mousePos.x - sx) < 10f && mousePos.y >= 0f && mousePos.y <= frameH)
+            {
+                const float labelW = 80f;
+                GUI.Label(new Rect(sx - labelW * 0.5f, frameH + 2f, labelW, LabelFontSize + 4f), "船", _styleLabel);
+            }
+        }
+
         /// <summary>绘制一条世界空间悬浮条（黑底+彩色填充），世界坐标经主相机投影，屏幕外自动跳过。</summary>
         private void DrawWorldBar(Camera cam, Vector3 worldPos, float frac, GUIStyle bgStyle, GUIStyle fillStyle, float barW, float barH)
         {
@@ -2140,7 +2483,7 @@ namespace BetterKingdom
         }
 
         private void DrawDotWithLabel(float worldX, float centerY, float baseRadius, GUIStyle style,
-            string label, bool labelAbove = false)
+            string label, bool labelAbove = true)
         {
             float sx = ToScreenX(worldX);
             Vector2 mousePos = Event.current.mousePosition;
@@ -2166,6 +2509,7 @@ namespace BetterKingdom
                 float labelY = labelAbove
                     ? centerY - radius - 2f - (LabelFontSize + 4f)
                     : centerY + radius + 2f;
+                if (labelY < 0f) labelY = 0f;
                 Color prev = GUI.color;
                 GUI.color = new Color(1f, 1f, 1f, anim);
                 GUI.Label(new Rect(labelX, labelY, labelW, LabelFontSize + 4f), label, _styleLabel);

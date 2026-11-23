@@ -99,6 +99,10 @@ namespace BetterKingdom
         private static int _rewiredRetryLeft = 20;  // 剩余重试次数（等玩家 2 稍后加入时有限重试）
 
         private static readonly List<KeyCode> _capturedKeys = new();   // 捕获到的按键（最多两个）
+        // 按键捕获时每帧都要枚举全部 KeyCode：Enum.GetValues 每次都会新建一个数组，
+        // 这里缓存一次（枚举值在运行时不会变化），避免捕获过程中逐帧产生垃圾。
+        private static KeyCode[] _allKeyCodes;
+        private static bool[] _keyUsable;   // 与 _allKeyCodes 一一对应：是否允许作为快捷键（排除鼠标/手柄）
 
         /// <summary>绑定并读取快捷键配置（打开窗口键 + 全部游戏按键改绑）。</summary>
         public static void InitConfig(ConfigFile config)
@@ -183,10 +187,11 @@ namespace BetterKingdom
         public static string UpdateCapture()
         {
             if (CaptureDone) return _capturedKeys.Count > 0 ? FormatKeys(_capturedKeys) : null;
-            foreach (KeyCode k in Enum.GetValues(typeof(KeyCode)))
+            EnsureKeyCodeTable();
+            for (int i = 0; i < _allKeyCodes.Length; i++)
             {
-                string ks = k.ToString();
-                if (ks.StartsWith("Mouse") || ks.StartsWith("Joystick")) continue;   // 鼠标/手柄键不作为快捷键
+                if (!_keyUsable[i]) continue;                       // 鼠标/手柄键不作为快捷键
+                KeyCode k = _allKeyCodes[i];
                 if (Input.GetKeyDown(k) && !_capturedKeys.Contains(k))
                 {
                     if (_capturedKeys.Count < 2) _capturedKeys.Add(k);
@@ -199,6 +204,25 @@ namespace BetterKingdom
                 return FormatKeys(_capturedKeys);
             }
             return null;
+        }
+
+        /// <summary>
+        /// 预建 KeyCode 表（只建一次）：捕获时逐帧枚举全部按键，原来每次都 Enum.GetValues（新建数组）
+        /// 并且每个键都 ToString()（新建字符串），在捕获窗口里每秒会产生成百上千的垃圾。
+        /// </summary>
+        private static void EnsureKeyCodeTable()
+        {
+            if (_allKeyCodes != null) return;
+            Array values = Enum.GetValues(typeof(KeyCode));
+            _allKeyCodes = new KeyCode[values.Length];
+            _keyUsable = new bool[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                KeyCode k = (KeyCode)values.GetValue(i);
+                _allKeyCodes[i] = k;
+                string name = k.ToString();
+                _keyUsable[i] = !name.StartsWith("Mouse") && !name.StartsWith("Joystick");
+            }
         }
 
         /// <summary>

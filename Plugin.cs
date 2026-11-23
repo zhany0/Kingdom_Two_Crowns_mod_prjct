@@ -18,6 +18,8 @@ namespace BetterKingdom
 
             // 绑定并读取功能开关的持久化配置（退出游戏后保留设置）
             ModWindowBehaviour.InitConfig(Config);
+            // 增量 GC 错峰（把每秒一次的整堆回收摊到多帧；不支持的运行时自动保持原样）
+            FeatureBehaviour.InitIncrementalGc();
 
             var go = new GameObject("BetterKingdom.MapOverlay");
             Object.DontDestroyOnLoad(go);
@@ -38,6 +40,8 @@ namespace BetterKingdom
             harmony.PatchAll(typeof(CursorSystemUpdatePatch));
             // 功能实现相关补丁：摇铃立即上船、禁用守墙排队
             harmony.PatchAll(typeof(EmbarkeeInstantBoardPatch));
+            // 税官每日利息上限由原版 8 调整为 100
+            harmony.PatchAll(typeof(BankerInterestCapPatch));
             // 摇铃选人窗口：付钱摇铃时拦截原生的召唤，先让玩家选择各职业带走人数
             harmony.PatchAll(typeof(BoatSummoningBellPayPatch));
             harmony.PatchAll(typeof(BoatSummonBellSelectPatch));
@@ -52,6 +56,8 @@ namespace BetterKingdom
             // 避怪强制：绕过原生 ShouldFlee 的“有活不避”闸门与 Scanner 固定 6 的探测半径限制
             harmony.PatchAll(typeof(WorkerForceFleePatch));
             harmony.PatchAll(typeof(ArcherForceFleePatch));
+            // 回城驻守的工人进城后切回游戏原生 Shelter(1) 驻守（围墙内不再由 MOD 接管移动）
+            harmony.PatchAll(typeof(WorkerPausedNativeShelterPatch));
         }
     }
 
@@ -93,13 +99,13 @@ namespace BetterKingdom
     {
         public static bool Prefix(TextGenerationSettings settings)
         {
+            // 快路径：字号正常时直接放行，不去碰 font 的 IL2CPP 属性
+            // （本补丁对游戏与 MOD 的每一次文本生成都会执行，是全局最热的补丁之一）
+            if (settings.fontSize != 0) return true;
             Font font = settings.font;
             if (font == null || !font.dynamic) return true;
-            if (settings.fontSize == 0)
-            {
-                settings.fontSize = font.fontSize > 0 ? font.fontSize : 14;
-                settings.fontStyle = FontStyle.Normal;
-            }
+            settings.fontSize = font.fontSize > 0 ? font.fontSize : 14;
+            settings.fontStyle = FontStyle.Normal;
             return true;
         }
     }
