@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Coatsink.Common;
 using HarmonyLib;
 using UnityEngine;
@@ -54,12 +55,23 @@ namespace BetterKingdom
         private static float _nextWallBoundsScan;              // 墙体边界下一次重建时刻（弓箭手纠错）
         private static float _nextSafetyBoundsScan;            // 城墙边界/避怪距离的下一次刷新时刻
         private static float _nextFleeEnemyScan;               // 下一次危险敌人扫描时刻（供 ShouldFlee 强制补丁使用）
-        private static readonly List<float> _fleeEnemyX = new(); // 危险敌人世界X缓存（仅X轴，与原生避怪比较口径一致）
+        private static readonly List<float> _fleeEnemyX = new(); // 危险敌人世界X缓存（仅X轴，与原生避怪比较口径一致；RefreshFleeEnemies 内排序供二分查找）
         internal static readonly HashSet<int> _stickyFleeArchers = new(); // 已触发避怪的弓箭手实例ID：逻辑与工人避怪粘滞相同
+        // 敌人分侧缓存：RefreshFleeEnemies 时按主城位置统计一次，ShouldFlee 热路径 O(1) 查询，
+        // 避免每个单位每帧都读一次主城坐标并遍历全部敌人。
+        private static bool _fleeSideCacheValid;
+        private static bool _fleeSideHasCastle;
+        private static float _fleeSideDivider;
+        private static bool _fleeHasEnemyLeft, _fleeHasEnemyRight;
         // 正在回城驻守的工人（键=实例ID）：有工作的保留 _queuedWork 与工作位占用，逐帧把 Mover 目标钉在
         // 驻守点上（奔跑速度），直到该侧进攻怪物清零后恢复暂停掉的工作；没工作的也纳入同一套驻守控制。
         private static readonly Dictionary<int, ShelterWorkerState> _shelterWorkers = new();
         private static readonly List<int> _shelterRemoveBuffer = new();   // 逐帧清理驻守列表时复用的移除缓冲
+        // 回城队伍分界线缓存：每帧最多遍历一次驻守工人，避免 ShouldJoinShelter 对每个工人
+        // 再遍历一遍全部驻守工人（原实现是 O(工人数×驻守数) 的互操作调用）。
+        private static int _shelterLineFrame = -1;
+        private static bool _shelterLineHasLeft, _shelterLineHasRight;
+        private static float _shelterLineLeft, _shelterLineRight;
         private static Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Enemy> _fleeEnemyBuffer;
         private static int _cachedKingdomId = -1;             // 用于检测换岛（Kingdom 实例变化）
         // 每帧缓存一次王国引用：ShouldFlee 强制补丁每帧对每个工人/弓箭手都会执行，
@@ -86,6 +98,14 @@ namespace BetterKingdom
         private static float _gcVerifyUntil;
         private static float _nextGcCheck;
 
+        /// <summary>
+        /// 记录补丁挂载失败：游戏更新导致个别目标方法改名/改签名时，只降级对应功能，不影响插件整体加载。
+        /// </summary>
+        internal static void NotePatchFailure(string patchName, Exception e)
+        {
+            ModPerf.Note("补丁 " + patchName + " 挂载失败（" + e.GetType().Name + "：" + e.Message + "），对应功能已降级");
+        }
+
         /// <summary>插件启动时调用一次：把 GC 切换到“手动 + 增量”模式（不支持的运行时保持原样）。</summary>
         internal static void InitIncrementalGc()
         {
@@ -95,11 +115,11 @@ namespace BetterKingdom
             {
                 // 运行时（il2cpp）自带增量回收能力（il2cpp_gc_collect_a_little / set_mode），
                 // 这里直接切到手动模式，由 Update 每帧推进一小片；切不过去就保持默认行为。
-                UnityEngine.Scripting.GarbageCollector.GCMode = UnityEngine.Scripting.GarbageCollector.Mode.Manual;
-                if (UnityEngine.Scripting.GarbageCollector.GCMode != UnityEngine.Scripting.GarbageCollector.Mode.Manual)
+                UnityEngine.Scripting.GarbageCollector.SetMode(UnityEngine.Scripting.GarbageCollector.Mode.Manual);
+                if (UnityEngine.Scripting.GarbageCollector.GetMode() != UnityEngine.Scripting.GarbageCollector.Mode.Manual)
                 {
                     ModPerf.Note("当前运行时无法切换到增量 GC（GCMode 仍为 " +
-                        UnityEngine.Scripting.GarbageCollector.GCMode + "），卡顿可能来自引擎整堆回收");
+                        UnityEngine.Scripting.GarbageCollector.GetMode() + "），卡顿可能来自引擎整堆回收");
                     return;
                 }
                 _gcBaseline = UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong();
@@ -107,7 +127,14 @@ namespace BetterKingdom
                 _nextGcCheck = Time.unscaledTime + 2f;
                 _gcState = 1;
             }
-            catch { _gcState = 2; }
+            catch (Exception e)
+            {
+                _gcState = 2;
+                // 切到 Manual 后若后续步骤抛异常，必须恢复引擎默认回收，否则游戏会失去自动 GC
+                try { UnityEngine.Scripting.GarbageCollector.SetMode(UnityEngine.Scripting.GarbageCollector.Mode.Enabled); }
+                catch { }
+                ModPerf.Note("增量 GC 不可用（" + e.GetType().Name + "：" + e.Message + "），保持引擎默认回收");
+            }
         }
 
         /// <summary>每帧推进一小片增量回收。必须在所有提前返回之前调用（读档/加载期间也要推进）。</summary>
@@ -141,6 +168,14 @@ namespace BetterKingdom
         // 城墙边界缓存（供弓箭手守墙bug修正使用）
         private struct WallBound { public float X; public float HalfW; public bool UnderConstruction; }
         private static readonly List<WallBound> _wallBounds = new();
+        // 城墙几何缓存：CollectWallBounds 重建时顺带算出该侧最外沿与主城分界，
+        // 让 ShouldFlee 热路径的 ComputeFleeRange / HasCompletedWallOnSide / TryGetOuterWallX 都是 O(1)，
+        // 不再对每个单位每帧重复读取主城坐标并遍历墙体列表。
+        private static bool _wallGeoValid;
+        private static bool _wallGeoHasCastle;
+        private static float _wallGeoCastleX;
+        private static bool _wallHasLeft, _wallHasRight;
+        private static float _wallOuterLeft, _wallOuterRight;
 
         /// <summary>正在回城驻守的工人状态：驻守侧、驻守点 X（首次触发时算一次）、是否同时暂停了工作。</summary>
         private sealed class ShelterWorkerState
@@ -165,6 +200,11 @@ namespace BetterKingdom
         // 传送门被毁后改派驻守侧时复用的工人缓冲
         private static Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Worker> _stationWorkerBuffer;
         private static float _nextStationSideCheck;   // 下一次传送门驻守侧检测时刻（周期检测）
+        // 驻守侧改派事件状态：连续两次检测到同一侧缺门才执行，避免传送门销毁/切换瞬间的瞬态 null
+        // 把整侧驻军错误改派；已处理后不再每 2 秒全量扫描工人（新工人由 OnEnable 补丁处理）。
+        private static Side? _pendingMissingPortalSide;
+        private static int _missingPortalStreak;
+        private static Side? _handledMissingPortalSide;
         // 周期性遍历复用缓冲：修正流程每 2 秒执行一次，反复分配 IL2CPP 数组会造成 GC 尖峰与掉帧
         private static Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Archer> _archerBuffer;
         private static Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Wall> _wallBuffer;
@@ -366,9 +406,11 @@ namespace BetterKingdom
         {
             ModPerf.Note("检测到洞窟流程：暂停 MOD 的 NPC 行为干预，交还游戏原生");
             _fleeEnemyX.Clear();
+            _fleeSideCacheValid = false;
             _stickyFleeArchers.Clear();
             _shelterWorkers.Clear();
             _shelterRemoveBuffer.Clear();
+            _shelterLineFrame = -1;
             _pendingInstantBoards.Clear();
             try
             {
@@ -698,6 +740,12 @@ namespace BetterKingdom
                 if (kid == _cachedKingdomId) return;
                 _cachedKingdomId = kid;
                 _wallBounds.Clear();
+                _wallGeoValid = false;
+                _fleeSideCacheValid = false;
+                _shelterLineFrame = -1;
+                _pendingMissingPortalSide = null;
+                _missingPortalStreak = 0;
+                _handledMissingPortalSide = null;
                 _nextWallBoundsScan = 0f;        // 新岛必须立刻重建墙体边界
                 _nextSafetyBoundsScan = 0f;
                 _nextFleeEnemyScan = 0f;
@@ -1262,44 +1310,103 @@ namespace BetterKingdom
         private void CollectWallBounds(Kingdom kingdom)
         {
             _wallBounds.Clear();
+            _wallGeoValid = false;
             try
             {
                 Il2CppSystem.Collections.Generic.ICollection<Wall> walls = kingdom.Walls;
-                if (walls == null) return;
-                int count = walls.Count;
-                if (count <= 0) return;
-                if (_wallBuffer == null || _wallBuffer.Length < count)
-                    _wallBuffer = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Wall>(Math.Max(count, 16));
-                var arr = _wallBuffer;
-                walls.CopyTo(arr, 0);
-                for (int i = 0; i < count; i++)
+                int count = walls != null ? walls.Count : 0;
+                if (count > 0)
                 {
-                    Wall wall = arr[i];
-                    if (!TryGetX(wall, out float x)) continue;
-                    // 施工中的城墙不能算作安全边界：刚付款的新墙/新塔会把最外层边界推到怪堆里，
-                    // 让驻守的工人被判定成“墙内/安全”而跑出去干活
-                    bool underConstruction = false;
-                    try
+                    if (_wallBuffer == null || _wallBuffer.Length < count)
+                        _wallBuffer = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Wall>(Math.Max(count, 16));
+                    var arr = _wallBuffer;
+                    walls.CopyTo(arr, 0);
+                    for (int i = 0; i < count; i++)
                     {
-                        WorkableBuilding building = wall._workableBuilding;
-                        underConstruction = building != null && building.UnderConstruction;
-                    }
-                    catch { }
+                        Wall wall = arr[i];
+                        if (!TryGetX(wall, out float x)) continue;
+                        // 施工中的城墙不能算作安全边界：刚付款的新墙/新塔会把最外层边界推到怪堆里，
+                        // 让驻守的工人被判定成“墙内/安全”而跑出去干活
+                        bool underConstruction = false;
+                        try
+                        {
+                            WorkableBuilding building = wall._workableBuilding;
+                            underConstruction = building != null && building.UnderConstruction;
+                        }
+                        catch { }
 
-                    // 墙体半宽：优先取碰撞体世界边界，失败用经验值 1（在建城墙通常还没有碰撞体，会走经验值）。
-                    // 注：这里每次重读而不用实例缓存——城墙升级可能替换子物体上的碰撞体，
-                    // 而半宽参与守墙/避怪判定（游戏性关键路径），缓存不准的代价远大于这点开销。
-                    float halfW = 1f;
-                    try
-                    {
-                        Collider2D col = wall.GetComponentInChildren<Collider2D>();
-                        if (col != null) halfW = Math.Max(0.3f, col.bounds.extents.x);
+                        // 墙体半宽：优先取碰撞体世界边界，失败用经验值 1（在建城墙通常还没有碰撞体，会走经验值）。
+                        // 注：这里每次重读而不用实例缓存——城墙升级可能替换子物体上的碰撞体，
+                        // 而半宽参与守墙/避怪判定（游戏性关键路径），缓存不准的代价远大于这点开销。
+                        float halfW = 1f;
+                        try
+                        {
+                            Collider2D col = wall.GetComponentInChildren<Collider2D>();
+                            if (col != null) halfW = Math.Max(0.3f, col.bounds.extents.x);
+                        }
+                        catch { }
+                        _wallBounds.Add(new WallBound { X = x, HalfW = halfW, UnderConstruction = underConstruction });
                     }
-                    catch { }
-                    _wallBounds.Add(new WallBound { X = x, HalfW = halfW, UnderConstruction = underConstruction });
                 }
             }
             catch { }
+            // 即使本岛还没有墙，也要缓存主城位置：ComputeFleeRange 在无墙时按主城距离兜底
+            RebuildWallGeoCache(kingdom);
+        }
+
+        /// <summary>
+        /// 由 _wallBounds 一次性算出左右侧最外沿、是否有已完成城墙与主城分界（O(墙数)，每 0.5 秒一次）。
+        /// 之后 ShouldFlee 热路径只读这些缓存字段，不再每个单位每帧重复读主城坐标并遍历墙列表。
+        /// </summary>
+        private static void RebuildWallGeoCache(Kingdom kingdom)
+        {
+            bool hasCastle = TryGetX(kingdom != null ? kingdom.castle : null, out float castleX);
+            bool hasLeft = false, hasRight = false;
+            float leftEdge = float.MaxValue, rightEdge = float.MinValue;
+            for (int i = 0; i < _wallBounds.Count; i++)
+            {
+                WallBound b = _wallBounds[i];
+                if (b.UnderConstruction) continue;
+                float edgeLeft = b.X - b.HalfW;
+                float edgeRight = b.X + b.HalfW;
+                if (hasCastle)
+                {
+                    // 与旧逻辑一致：墙 X 恰好等于主城时，左右两侧都算
+                    if (b.X <= castleX)
+                    {
+                        hasLeft = true;
+                        if (edgeLeft < leftEdge) leftEdge = edgeLeft;
+                    }
+                    if (b.X >= castleX)
+                    {
+                        hasRight = true;
+                        if (edgeRight > rightEdge) rightEdge = edgeRight;
+                    }
+                }
+                else
+                {
+                    if (edgeLeft < leftEdge) leftEdge = edgeLeft;
+                    if (edgeRight > rightEdge) rightEdge = edgeRight;
+                }
+            }
+
+            _wallGeoHasCastle = hasCastle;
+            _wallGeoCastleX = castleX;
+            _wallOuterLeft = leftEdge;
+            _wallOuterRight = rightEdge;
+            if (hasCastle)
+            {
+                _wallHasLeft = hasLeft;
+                _wallHasRight = hasRight;
+            }
+            else
+            {
+                // 取不到主城时旧逻辑把“任意已完成城墙”视为两侧都有墙，左右分别取全局最外沿
+                bool any = leftEdge != float.MaxValue || rightEdge != float.MinValue;
+                _wallHasLeft = any;
+                _wallHasRight = any;
+            }
+            _wallGeoValid = true;
         }
 
         /// <summary>若 worldX 位于某墙体内部，计算修正位置（墙后城堡一侧，与墙保持 1 格间距）。</summary>
@@ -1366,6 +1473,23 @@ namespace BetterKingdom
         /// <summary>同上，但侧别由调用方给（补丁里本来就要用侧别，避免重复读 CampfireWorldPosition）。</summary>
         internal static float ComputeFleeRange(Kingdom kingdom, float x, Side side)
         {
+            // 热路径（每个工人/弓箭手每帧调用）：城墙几何与主城坐标都来自 0.5 秒重建的缓存，
+            // 这里只做浮点比较，不再读主城 transform、也不再遍历墙体列表。
+            if (_wallGeoValid)
+            {
+                bool sideHasWall = _wallGeoHasCastle
+                    ? (side == Side.Left ? _wallHasLeft : _wallHasRight)
+                    : (_wallHasLeft || _wallHasRight);
+                if (sideHasWall)
+                {
+                    float outerX = side == Side.Left ? _wallOuterLeft : _wallOuterRight;
+                    if (side == Side.Left ? x >= outerX : x <= outerX) return 0f;   // 墙内：不需要避怪
+                    return Mathf.Abs(x - outerX) * FleeRangeWallFactor;
+                }
+                if (_wallGeoHasCastle)
+                    return Mathf.Abs(x - _wallGeoCastleX) * FleeRangeWallFactor;
+                return InitialFleeRange;
+            }
             try
             {
                 if (HasCompletedWallOnSide(kingdom, side))
@@ -1386,6 +1510,11 @@ namespace BetterKingdom
         /// <summary>该侧是否有已完成城墙（施工中的不算；对侧的墙不算）。</summary>
         private static bool HasCompletedWallOnSide(Kingdom kingdom, Side side)
         {
+            if (_wallGeoValid)
+            {
+                if (!_wallGeoHasCastle) return _wallHasLeft || _wallHasRight;
+                return side == Side.Left ? _wallHasLeft : _wallHasRight;
+            }
             float castleX;
             bool hasCastle = TryGetX(kingdom != null ? kingdom.castle : null, out castleX);
             for (int i = 0; i < _wallBounds.Count; i++)
@@ -1412,10 +1541,12 @@ namespace BetterKingdom
         private static void RefreshFleeEnemies()
         {
             _fleeEnemyX.Clear();
+            _fleeSideCacheValid = false;
+            Kingdom kingdom = null;
             try
             {
                 Managers managers = SingletonMonoBehaviour<Managers>.Inst;
-                Kingdom kingdom = managers != null ? managers.kingdom : null;
+                kingdom = managers != null ? managers.kingdom : null;
                 EnemyManager em = managers != null ? managers.enemies : null;
                 if (kingdom == null || em == null) return;
                 var all = em.AllEnemies;
@@ -1450,8 +1581,35 @@ namespace BetterKingdom
                 }
             }
             catch { }
-            // 没有危险敌人时避怪粘滞没有任何意义；放在这里清理，避免热路径补丁为清理而多做互操作
-            if (_fleeEnemyX.Count == 0) _stickyFleeArchers.Clear();
+            int n = _fleeEnemyX.Count;
+            if (n == 0)
+            {
+                // 没有危险敌人时避怪粘滞没有任何意义；放在这里清理，避免热路径补丁为清理而多做互操作
+                _stickyFleeArchers.Clear();
+                return;
+            }
+
+            // 排序后 ShouldFlee 补丁用二分查找最近的敌人，把每个单位的 O(敌人数) 扫描降为 O(log 敌人数)
+            _fleeEnemyX.Sort();
+
+            // 敌人分侧缓存：按主城分界统计一次，之后 HasEnemyOnSide/Of 都是 O(1)
+            bool hasCastle = TryGetX(kingdom != null ? kingdom.castle : null, out float divider);
+            _fleeSideHasCastle = hasCastle;
+            _fleeSideDivider = divider;
+            if (!hasCastle)
+            {
+                // 与旧逻辑一致：取不到主城分界时，任一侧有敌人就视为两侧都有威胁
+                _fleeHasEnemyLeft = true;
+                _fleeHasEnemyRight = true;
+            }
+            else
+            {
+                int cut = 0;
+                while (cut < n && _fleeEnemyX[cut] < divider) cut++;
+                _fleeHasEnemyLeft = cut > 0;
+                _fleeHasEnemyRight = cut < n;
+            }
+            _fleeSideCacheValid = true;
         }
 
         /// <summary>
@@ -1464,11 +1622,25 @@ namespace BetterKingdom
         internal static void ForceFleeIfThreatened(float fleeRange, float x, ref bool result)
         {
             if (result || fleeRange <= 0f || _fleeEnemyX.Count == 0) return;
-            float best = float.MaxValue;
-            for (int i = 0; i < _fleeEnemyX.Count; i++)
+            // _fleeEnemyX 已排序：二分查找最近敌人，把 O(敌人数) 扫描降为 O(log 敌人数)。
+            // 该函数每帧对每个工人/弓箭手都会调用，是避怪热路径里调用次数最多的一段。
+            int count = _fleeEnemyX.Count;
+            int idx = _fleeEnemyX.BinarySearch(x);
+            float best;
+            if (idx >= 0)
             {
-                float d = Mathf.Abs(_fleeEnemyX[i] - x);
-                if (d < best) best = d;
+                best = 0f;
+            }
+            else
+            {
+                idx = ~idx;
+                best = float.MaxValue;
+                if (idx < count) best = Mathf.Abs(_fleeEnemyX[idx] - x);
+                if (idx > 0)
+                {
+                    float d = Mathf.Abs(_fleeEnemyX[idx - 1] - x);
+                    if (d < best) best = d;
+                }
             }
             if (best < fleeRange) result = true;
         }
@@ -1481,6 +1653,11 @@ namespace BetterKingdom
         internal static bool HasEnemyOnSide(Kingdom kingdom, float x)
         {
             if (_fleeEnemyX.Count == 0) return false;
+            if (_fleeSideCacheValid)
+            {
+                if (!_fleeSideHasCastle) return true;
+                return x < _fleeSideDivider ? _fleeHasEnemyLeft : _fleeHasEnemyRight;
+            }
             if (!TryGetX(kingdom != null ? kingdom.castle : null, out float divider)) return true;
             bool leftSide = x < divider;
             for (int i = 0; i < _fleeEnemyX.Count; i++)
@@ -1499,6 +1676,11 @@ namespace BetterKingdom
         internal static bool HasEnemyOnSideOf(Kingdom kingdom, Side side)
         {
             if (_fleeEnemyX.Count == 0) return false;
+            if (_fleeSideCacheValid)
+            {
+                if (!_fleeSideHasCastle) return true;
+                return side == Side.Left ? _fleeHasEnemyLeft : _fleeHasEnemyRight;
+            }
             if (!TryGetX(kingdom != null ? kingdom.castle : null, out float divider)) return true;
             bool wantLeft = side == Side.Left;
             for (int i = 0; i < _fleeEnemyX.Count; i++)
@@ -1598,6 +1780,20 @@ namespace BetterKingdom
             ShelterWorkerState paused;
             if (!_shelterWorkers.TryGetValue(id, out paused)) return false;
 
+            // 已交还原生 Shelter 的工人：只要目标侧仍是驻守侧，直接沿用原生 Shelter。
+            // 原实现会在状态选择器里对每个驻守工人每帧重读位置并遍历墙体列表，血月期间开销很大；
+            // 交接后站位由游戏负责，无需重复校验城墙。
+            if (paused.HandedOver)
+            {
+                try
+                {
+                    if (worker._targetSide != paused.Side) return false;
+                }
+                catch { return false; }
+                state = WorkerBehaviourShelter;
+                return true;
+            }
+
             Managers managers = SingletonMonoBehaviour<Managers>.Inst;
             Kingdom kingdom = managers != null ? managers.kingdom : null;
             if (kingdom == null) return false;
@@ -1621,29 +1817,53 @@ namespace BetterKingdom
         /// </summary>
         internal static bool ShouldJoinShelter(Worker self, Side side, float x)
         {
-            if (self == null) return false;
-            int selfId;
-            try { selfId = self.GetInstanceID(); }
-            catch { return false; }
+            if (self == null || _shelterWorkers.Count == 0) return false;
+            // 每帧最多遍历一次驻守列表，得到左右两侧“回城队伍最内侧 X”。
+            // 原实现对每个工人再遍历一遍全部驻守工人并逐个读 transform，是 O(工人×驻守) 的互操作调用，
+            // 血月期间几乎所有工人都在驻守时会造成每帧数万次原生调用，是主要卡顿来源。
+            RefreshShelterLineCacheIfNeeded();
+            bool hasLine = side == Side.Right ? _shelterLineHasRight : _shelterLineHasLeft;
+            if (!hasLine) return false;
+            float line = side == Side.Right ? _shelterLineRight : _shelterLineLeft;
+            return side == Side.Right ? x >= line : x <= line;
+        }
 
-            bool hasLine = false;
-            float line = 0f;
+        /// <summary>
+        /// 重建回城队伍分界线：左侧取驻守工人中最大的 X（最内侧），右侧取最小的 X。
+        /// 缓存按帧失效，本帧内最多扫描一次驻守列表。
+        /// </summary>
+        private static void RefreshShelterLineCacheIfNeeded()
+        {
+            int frame = Time.frameCount;
+            if (_shelterLineFrame == frame) return;
+            _shelterLineFrame = frame;
+            _shelterLineHasLeft = false;
+            _shelterLineHasRight = false;
+            _shelterLineLeft = 0f;
+            _shelterLineRight = 0f;
             foreach (KeyValuePair<int, ShelterWorkerState> kv in _shelterWorkers)
             {
-                if (kv.Key == selfId) continue;
                 ShelterWorkerState state = kv.Value;
-                if (state.Side != side) continue;
                 Worker other = state.Worker;
                 if (other == null) continue;
                 if (!TryGetX(other, out float ox)) continue;
-                if (!hasLine || (side == Side.Right ? ox < line : ox > line))
+                if (state.Side == Side.Left)
                 {
-                    line = ox;
-                    hasLine = true;
+                    if (!_shelterLineHasLeft || ox > _shelterLineLeft)
+                    {
+                        _shelterLineLeft = ox;
+                        _shelterLineHasLeft = true;
+                    }
+                }
+                else
+                {
+                    if (!_shelterLineHasRight || ox < _shelterLineRight)
+                    {
+                        _shelterLineRight = ox;
+                        _shelterLineHasRight = true;
+                    }
                 }
             }
-            if (!hasLine) return false;
-            return side == Side.Right ? x >= line : x <= line;
         }
 
         /// <summary>
@@ -1766,6 +1986,7 @@ namespace BetterKingdom
             {
                 _shelterWorkers.Clear();
                 _towerGuardSlotCache.Clear();
+                _shelterLineFrame = -1;
                 return;
             }
 
@@ -1789,6 +2010,10 @@ namespace BetterKingdom
                         continue;
                     }
 
+                    // 已交还游戏原生：站位/移动由原生 Flee/Shelter 负责，直到该侧怪物清零。
+                    // 放在 WorkPaused 同步之前，省掉已交接工人每帧两次互操作读取。
+                    if (state.HandedOver) continue;
+
                     // 工作被游戏判定失效时不再暂停工作，但继续驻守到该侧清零
                     if (state.WorkPaused)
                     {
@@ -1797,9 +2022,6 @@ namespace BetterKingdom
                         catch { hasWork = false; }
                         if (!hasWork) state.WorkPaused = false;
                     }
-
-                    // 已交还游戏原生：站位/移动由原生 Flee/Shelter 负责，直到该侧怪物清零
-                    if (state.HandedOver) continue;
 
                     if (!TryGetX(worker, out float x)) { _shelterRemoveBuffer.Add(id); continue; }
 
@@ -1959,7 +2181,25 @@ namespace BetterKingdom
             try
             {
                 Side? destroyedSide = GetMissingPortalSide();
-                if (destroyedSide == null) return;
+                if (destroyedSide == null)
+                {
+                    // 两侧都有门（或两侧都没门）：清空事件状态，下一次真正的单侧缺门事件可重新处理
+                    _pendingMissingPortalSide = null;
+                    _missingPortalStreak = 0;
+                    _handledMissingPortalSide = null;
+                    return;
+                }
+                if (destroyedSide == _handledMissingPortalSide) return;   // 该事件已处理，新增工人由 OnEnable 补丁负责
+                if (_pendingMissingPortalSide != destroyedSide)
+                {
+                    // 第一次看到该侧缺门：先观察一次，避免传送门切换瞬间的瞬态 null 直接改派整侧驻军
+                    _pendingMissingPortalSide = destroyedSide;
+                    _missingPortalStreak = 1;
+                    return;
+                }
+                if (++_missingPortalStreak < 2) return;   // 连续两次（约 4 秒）确认后才执行
+
+                _handledMissingPortalSide = destroyedSide;
                 Side targetSide = destroyedSide.Value == Side.Left ? Side.Right : Side.Left;
 
                 Managers managers = SingletonMonoBehaviour<Managers>.Inst;
@@ -1972,6 +2212,7 @@ namespace BetterKingdom
                 workers.CopyTo(_stationWorkerBuffer, 0);
 
                 int count = workers.Count;
+                int changed = 0;
                 for (int i = 0; i < count; i++)
                 {
                     Worker w = _stationWorkerBuffer[i];
@@ -1980,9 +2221,13 @@ namespace BetterKingdom
                     {
                         if (w._targetSide != destroyedSide.Value) continue;
                         w._targetSide = targetSide;   // 仅切驻守侧，其它状态一概不碰
+                        changed++;
                     }
                     catch { }
                 }
+                if (changed > 0)
+                    ModPerf.Note("驻守侧改派：" + (destroyedSide.Value == Side.Left ? "左侧" : "右侧")
+                        + "无传送门，" + changed + " 名工人改到" + (targetSide == Side.Left ? "左侧" : "右侧"));
             }
             catch { }
         }
@@ -2261,6 +2506,9 @@ namespace BetterKingdom
         /// </summary>
         internal static Side AttackSideFromX(Kingdom kingdom, float x)
         {
+            // 主城坐标随城墙几何一起缓存（0.5 秒刷新），热路径不再每个单位每帧读 transform
+            if (_wallGeoValid && _wallGeoHasCastle)
+                return x < _wallGeoCastleX ? Side.Left : Side.Right;
             float divider;
             if (TryGetX(kingdom != null ? kingdom.castle : null, out divider))
                 return x < divider ? Side.Left : Side.Right;
@@ -2275,6 +2523,28 @@ namespace BetterKingdom
         private static bool TryGetOuterWallX(Kingdom kingdom, Side side, out float x)
         {
             x = 0f;
+            if (_wallGeoValid)
+            {
+                if (_wallGeoHasCastle)
+                {
+                    bool sideHasWall = side == Side.Left ? _wallHasLeft : _wallHasRight;
+                    if (sideHasWall)
+                    {
+                        x = side == Side.Left ? _wallOuterLeft : _wallOuterRight;
+                        return true;
+                    }
+                    // 该侧没有城墙时退回城堡位置（调用方用 HasCompletedWallOnSide 区分“无墙”）
+                    x = _wallGeoCastleX;
+                    return true;
+                }
+                if (_wallHasLeft || _wallHasRight)
+                {
+                    x = side == Side.Left ? _wallOuterLeft : _wallOuterRight;
+                    return true;
+                }
+                return false;
+            }
+
             float castleX;
             bool hasCastle = TryGetX(kingdom != null ? kingdom.castle : null, out castleX);
             int n = _wallBounds.Count;
@@ -2554,27 +2824,34 @@ namespace BetterKingdom
                 // 期间绝不因为“已回到城墙内”而放行（那正是回墙后又向外跑的根因）。
                 if (FeatureBehaviour.TryHandleShelterShouldFlee(__instance, kingdom, ref __result)) return;
 
-                bool hasWork;
-                try { hasWork = __instance._currentWork != null || __instance._queuedWork != null; }
-                catch { hasWork = false; }
-
                 // 驻守侧用工人“当前所在侧”，保证回城点永远在本侧。
                 // 不能用 _targetSide：它在换侧/驻守侧改派后可能与工人当前位置不一致，
                 // 一旦按它算驻守点（或交给原生 Shelter），工人就会从这一侧一路跑到另一侧。
                 // （侧别一次算好，既给避怪阈值用，也给后面的同侧判定用）
                 Side side = FeatureBehaviour.AttackSideFromX(kingdom, x);
-                float fleeRange = FeatureBehaviour.ComputeFleeRange(kingdom, x, side);
-                FeatureBehaviour.ForceFleeIfThreatened(fleeRange, x, ref __result);
-
                 bool enemiesOnSide = FeatureBehaviour.HasEnemyOnSideOf(kingdom, side);
+
+                // 只有本侧真有进攻怪物时才触发避怪。原实现用“全图最近敌人”判定，
+                // 城墙较远时对侧敌人也会落进阈值；原生 Flee 的落点按 _targetSide 计算，
+                // 驻守侧被改派后就会把整侧工人带向另一侧。
+                if (enemiesOnSide)
+                {
+                    float fleeRange = FeatureBehaviour.ComputeFleeRange(kingdom, x, side);
+                    FeatureBehaviour.ForceFleeIfThreatened(fleeRange, x, ref __result);
+                }
 
                 // 回城波：同侧已有工人在回城，且自己与它同坐标或更靠外 → 立即也回城，
                 // 保证回城队伍外侧不会还有人继续干活（不必等敌人进入自己的动态避怪距离）。
-                bool joinShelter = FeatureBehaviour.ShouldJoinShelter(__instance, side, x);
+                bool joinShelter = enemiesOnSide && FeatureBehaviour.ShouldJoinShelter(__instance, side, x);
 
                 if (enemiesOnSide && (__result || joinShelter))
                 {
                     __result = true;
+                    // 工作状态只在确实要进入驻守时读取：绝大多数工人不在回城判定内，
+                    // 把两次互操作读取从每帧全员下移到少数命中者。
+                    bool hasWork;
+                    try { hasWork = __instance._currentWork != null || __instance._queuedWork != null; }
+                    catch { hasWork = false; }
                     // 有工作就暂停工作；没工作也纳入统一驻守控制（避免原生 Flee 落点跑到另一侧）
                     FeatureBehaviour.EnsureShelter(__instance, kingdom, side, x, hasWork);
                 }
@@ -2617,16 +2894,56 @@ namespace BetterKingdom
     /// 回城驻守的工人一旦跑进该侧城墙内侧，就把状态机选择结果改成游戏原生 Shelter(1)，
     /// 由游戏自己完成“驻守”的站位（和原生一样蹲在城墙内侧），MOD 不再逐帧接管移动，避免在墙边来回跑。
     /// 仅当工人的 _targetSide 与当前所在侧一致、且该侧有已完成城墙时才改写，避免原生落点把工人带去另一侧。
+    /// 注意：目标方法位于编译器生成的闭包类（Worker/__c__DisplayClassXXX_0）里，闭包编号会随游戏更新变化，
+    /// 因此不再硬编码类型名，改为运行时在 Worker 的嵌套类型中按方法签名动态定位后打补丁。
     /// </summary>
-    [HarmonyPatch(typeof(Worker.__c__DisplayClass111_0), "_Behaviour_b__0")]
     public static class WorkerPausedNativeShelterPatch
     {
-        public static void Postfix(Worker.__c__DisplayClass111_0 __instance, ref int __result)
+        private static PropertyInfo _thisProperty;
+        private static bool _applied;
+
+        /// <summary>在 Plugin.Load 中调用：动态定位 Worker 行为闭包方法并挂上 Postfix。</summary>
+        public static void Apply(Harmony harmony)
         {
-            if (FeatureBehaviour.NativeBehaviorOnly) return;
+            if (_applied) return;
             try
             {
-                Worker worker = __instance.__4__this;
+                MethodInfo target = null;
+                foreach (Type nested in typeof(Worker).GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    MethodInfo method = nested.GetMethod("_Behaviour_b__0",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    if (method == null || method.ReturnType != typeof(int) || method.GetParameters().Length != 0) continue;
+                    PropertyInfo self = nested.GetProperty("__4__this",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    if (self == null || !typeof(Worker).IsAssignableFrom(self.PropertyType)) continue;
+                    target = method;
+                    _thisProperty = self;
+                    break;
+                }
+                if (target == null)
+                {
+                    ModPerf.Note("未找到 Worker 行为闭包方法 _Behaviour_b__0，回城驻守 Shelter 接管本次不生效");
+                    return;
+                }
+                MethodInfo postfix = typeof(WorkerPausedNativeShelterPatch).GetMethod(nameof(Postfix),
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                harmony.Patch(target, postfix: new HarmonyMethod(postfix));
+                _applied = true;
+            }
+            catch (Exception e)
+            {
+                ModPerf.Note("Worker 行为闭包补丁挂载失败（" + e.GetType().Name + "：" + e.Message + "）");
+            }
+        }
+
+        public static void Postfix(object __instance, ref int __result)
+        {
+            if (FeatureBehaviour.NativeBehaviorOnly || __instance == null || _thisProperty == null) return;
+            try
+            {
+                Worker worker = _thisProperty.GetValue(__instance) as Worker;
+                if (worker == null) return;
                 FeatureBehaviour.TryOverrideShelterBehaviour(worker, ref __result);
             }
             catch { }
@@ -2666,12 +2983,13 @@ namespace BetterKingdom
 
                 int id = __instance.GetInstanceID();
 
-                // 箭塔守卫槽上的弓箭手：行为完全交还游戏原生，MOD 不干预。
-                // （之前在塔上会朝避怪落点“跑在空中”，就是 MOD 覆盖了原生 ShouldFlee。）
-                // 只排除箭塔槽；城墙守卫槽弓手继续走 MOD 动态避怪，离开箭塔后同样恢复 MOD 干预。
-                GuardSlot guardSlot;
-                try { guardSlot = __instance._guardSlot; } catch { guardSlot = null; }
-                if (FeatureBehaviour.IsTowerGuardSlot(guardSlot))
+                // 已在守卫槽（箭塔或城墙）上的弓箭手行为完全交还游戏原生：它们本来就在岗位射击，
+                // MOD 再强制 Flee 会让整侧守军离开岗位；原生 Flee 落点按驻守侧计算，
+                // 驻守侧被改派后就会出现“整侧弓箭手一起跑向另一侧”。
+                bool inGuardSlot;
+                try { inGuardSlot = __instance.inGuardSlot || __instance._guardSlot != null; }
+                catch { inGuardSlot = false; }
+                if (inGuardSlot)
                 {
                     FeatureBehaviour._stickyFleeArchers.Remove(id);
                     return;
@@ -2681,12 +2999,19 @@ namespace BetterKingdom
                 Kingdom kingdom = FeatureBehaviour.CachedKingdom;
                 if (kingdom == null) return;
 
+                // 只对本侧有敌人的弓箭手触发避怪：对侧敌人再近也不应把这一侧的守军带走
+                if (!FeatureBehaviour.HasEnemyOnSide(kingdom, x))
+                {
+                    FeatureBehaviour._stickyFleeArchers.Remove(id);
+                    return;
+                }
+
                 float fleeRange = FeatureBehaviour.ComputeFleeRange(kingdom, x);
                 FeatureBehaviour.ForceFleeIfThreatened(fleeRange, x, ref __result);
 
                 // 避怪粘滞（与工人相同）：粘滞只对城墙外的弓箭手生效，
                 // 回到城墙内（fleeRange=0）后解除粘滞，交还原生驻守行为。
-                if (FeatureBehaviour.HasEnemyOnSide(kingdom, x) && fleeRange > 0f)
+                if (fleeRange > 0f)
                 {
                     if (__result || FeatureBehaviour._stickyFleeArchers.Contains(id))
                     {
@@ -2696,7 +3021,7 @@ namespace BetterKingdom
                 }
                 else
                 {
-                    FeatureBehaviour._stickyFleeArchers.Remove(id);   // 怪物清零或已回到城墙内：解除粘滞，交还原生行为
+                    FeatureBehaviour._stickyFleeArchers.Remove(id);   // 已回到城墙内：解除粘滞，交还原生行为
                 }
             }
             catch { }
@@ -2742,6 +3067,8 @@ namespace BetterKingdom
         private static bool _started;
         private static float _windowStart, _lastImmediate;
         private static int _count40, _count60, _count100;
+        private static int _frames, _count20, _count30;
+        private static float _sumMs;
         private static float _maxMs;
         private static float _maxTaskMs;
         private static string _maxTask;
@@ -2755,7 +3082,7 @@ namespace BetterKingdom
             try { Log.LogInfo("[Perf] " + message); } catch { }
         }
 
-        internal static void End(string task, long mark)
+        internal static float End(string task, long mark)
         {
             try
             {
@@ -2768,8 +3095,9 @@ namespace BetterKingdom
                     _maxTask = task;
                     _maxTaskAt = now;
                 }
+                return (float)ms;
             }
-            catch { }
+            catch { return 0f; }
         }
 
         internal static void Tick(float dtMs)
@@ -2792,6 +3120,11 @@ namespace BetterKingdom
                     if (dtMs >= BigSpikeMs) _count100++;
                     if (dtMs > _maxMs) _maxMs = dtMs;
                 }
+                // 20/30ms 档位与平均帧时间：用来区分“持续低帧率”和“偶发整堆 GC 尖峰”
+                _frames++;
+                _sumMs += dtMs;
+                if (dtMs >= 20f) _count20++;
+                if (dtMs >= 30f) _count30++;
 
                 if (dtMs >= BigSpikeMs && now - _lastImmediate >= ImmediateCooldown)
                 {
@@ -2805,12 +3138,20 @@ namespace BetterKingdom
                 }
 
                 if (now - _windowStart < WindowSeconds) return;
-                if (_count40 > 0)
+                // 有 40ms 尖峰、20ms 档位超过 10 帧、或平均帧时间偏高时都写一条，便于识别持续卡顿
+                if (_count40 > 0 || _count20 >= 10 || (_frames > 0 && _sumMs / _frames >= 16f))
                 {
                     _sb.Clear();
                     _sb.Append("[Perf] 最近").Append((now - _windowStart).ToString("0")).Append("秒：>=40ms ")
                         .Append(_count40).Append(" 次，>=60ms ").Append(_count60).Append(" 次，>=100ms ")
                         .Append(_count100).Append(" 次，最大 ").Append(_maxMs.ToString("0.0")).Append("ms");
+                    if (_frames > 0)
+                    {
+                        float avg = _sumMs / _frames;
+                        _sb.Append("，平均 ").Append(avg.ToString("0.00")).Append("ms(≈")
+                            .Append((1000f / Mathf.Max(0.01f, avg)).ToString("0")).Append("FPS)")
+                            .Append("，>=20ms ").Append(_count20).Append(" 次，>=30ms ").Append(_count30).Append(" 次");
+                    }
                     if (!string.IsNullOrEmpty(_maxTask) && now - _maxTaskAt <= WindowSeconds)
                         _sb.Append("，最慢任务 ").Append(_maxTask).Append(" ").Append(_maxTaskMs.ToString("0.00")).Append("ms");
                     AppendContext();
@@ -2818,6 +3159,9 @@ namespace BetterKingdom
                 }
                 _windowStart = now;
                 _count40 = _count60 = _count100 = 0;
+                _count20 = _count30 = 0;
+                _frames = 0;
+                _sumMs = 0f;
                 _maxMs = 0f;
                 _maxTaskMs = 0f;
                 _maxTask = null;
