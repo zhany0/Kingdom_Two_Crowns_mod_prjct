@@ -134,6 +134,7 @@ namespace BetterKingdom
         private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Wall> _wallScanBuffer;
         private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Tower> _towerScanBuffer;
         private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Farmhouse> _farmhouseMarkerBuffer;  // 已建成农田小屋集合拷贝缓冲
+        private Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<BeggarCamp> _campScanBuffer;      // 难民营集合拷贝缓冲（每 3 秒重建，避免反复分配）
         private float _nextLightRefresh, _nextMediumRefresh, _nextHeavyRefresh;
         // 全场景扫描（FindObjectsByType）彼此错峰：集中在一帧执行会形成帧尖峰
         private float _nextCaveScan, _nextFarmScan, _nextHouseScan;
@@ -227,6 +228,13 @@ namespace BetterKingdom
         private const float HoverGrowScale = 0.5f;
         // 键为 (label哈希 << 32 | 坐标位)，避免每次调用拼接字符串产生 GC
         private readonly Dictionary<long, float> _hoverAnim = new();
+        private readonly List<long> _hoverRemove = new();
+        private float _nextHoverPrune;
+        private float _nextSlowGuiLog;   // OnGUI 慢帧诊断日志的节流
+        // IMGUI 文本复用：LabelCached(Rect, string, ...) 每次调用都会封送托管字符串并生成临时 GUIContent，
+        // 是覆盖层每帧托管垃圾的主要来源之一。文本未变化时复用同一实例，避免重复封送。
+        private readonly GUIContent _labelContent = new GUIContent();
+        private string _labelContentText;
 
         private void Awake()
         {
@@ -1853,9 +1861,12 @@ namespace BetterKingdom
                 Il2CppSystem.Collections.Generic.HashSet<BeggarCamp> camps = kingdom.BeggarCamps;
                 if (camps != null && camps.Count > 0)
                 {
-                    var arr = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<BeggarCamp>(camps.Count);
+                    int n = camps.Count;
+                    if (_campScanBuffer == null || _campScanBuffer.Length < n)
+                        _campScanBuffer = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<BeggarCamp>(Math.Max(n, 8));
+                    var arr = _campScanBuffer;
                     camps.CopyTo(arr, 0);
-                    for (int i = 0; i < arr.Count; i++)
+                    for (int i = 0; i < n; i++)
                     {
                         BeggarCamp camp = arr[i];
                         if (camp == null || !TryGetX(camp, out float x)) continue;
@@ -2246,6 +2257,7 @@ namespace BetterKingdom
             if (Event.current.type != EventType.Repaint) return;
 
             long guiMark = ModPerf.Mark();
+            PruneHoverAnimIfNeeded();
             bool isMenuOpen = _isMenuOpen;
             GUI.depth = 100;
 
@@ -2267,7 +2279,7 @@ namespace BetterKingdom
                         _strHint = "按 " + ModWindowBehaviour.OpenKeyDisplay + " 进入BetterKingdom MOD设置菜单";
                         _hintDirty = false;
                     }
-                    GUI.Label(new Rect(screenW * 0.5f - hintW * 0.5f, frameH + 4f, hintW, LabelFontSize + 6f),
+                    LabelCached(new Rect(screenW * 0.5f - hintW * 0.5f, frameH + 4f, hintW, LabelFontSize + 6f),
                         _strHint, _styleLabel);
                 }
 
@@ -2350,7 +2362,7 @@ namespace BetterKingdom
             if (_strCoins != null && ModWindowBehaviour.ShowCoins)
             {
                 coinsPanelH = infoLineH + 8f;
-                GUI.Label(new Rect(infoX, topPanelY, 290f, infoLineH), _strCoins, _styleInfo);
+                LabelCached(new Rect(infoX, topPanelY, 290f, infoLineH), _strCoins, _styleInfo);
             }
 
             // 职业统计面板（左上角，金币面板下方；金币面板存在时整体下移让出空间）
@@ -2359,10 +2371,10 @@ namespace BetterKingdom
                 float jobPanelY = topPanelY + coinsPanelH + (coinsPanelH > 0f ? 10f : 0f);
                 float jobLineH = JobFontSize + 8f;
                 float jobPanelW = 160f;
-                GUI.Label(new Rect(infoX, jobPanelY, jobPanelW, jobLineH), "职业统计", _styleJob);
+                LabelCached(new Rect(infoX, jobPanelY, jobPanelW, jobLineH), "职业统计", _styleJob);
                 for (int i = 0; i < _jobLines.Count; i++)
                 {
-                    GUI.Label(new Rect(infoX, jobPanelY + jobLineH * (i + 1), jobPanelW, jobLineH), _jobLines[i], _styleJob);
+                    LabelCached(new Rect(infoX, jobPanelY + jobLineH * (i + 1), jobPanelW, jobLineH), _jobLines[i], _styleJob);
                 }
             }
 
@@ -2380,16 +2392,28 @@ namespace BetterKingdom
                     int infoRow = 0;
                     if (showTime)
                     {
-                        GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 280f, infoLineH), _strTime, _styleInfo);
+                        LabelCached(new Rect(infoX, infoPanelY + infoRow * infoLineH, 280f, infoLineH), _strTime, _styleInfo);
                         infoRow++;
                     }
                     if (showSeason)
                     {
-                        GUI.Label(new Rect(infoX, infoPanelY + infoRow * infoLineH, 290f, infoLineH), _strSeason, _styleInfo);
+                        LabelCached(new Rect(infoX, infoPanelY + infoRow * infoLineH, 290f, infoLineH), _strSeason, _styleInfo);
                     }
                 }
             }
-            ModPerf.End("OnGUI", guiMark);
+            float guiMs = ModPerf.End("OnGUI", guiMark);
+            // 慢 Repaint 诊断：若标记数量很少却仍很慢，说明耗时来自引擎 GC/字体图集，而不是绘制算法
+            if (guiMs >= 20f && Time.unscaledTime >= _nextSlowGuiLog)
+            {
+                _nextSlowGuiLog = Time.unscaledTime + 2f;
+                int markers = _portalX.Count + _caveMarkers.Count + _teleporterX.Count + _portMarkers.Count
+                    + _wallMarkers.Count + _towerMarkers.Count + _campMarkers.Count + _houseMarkers.Count
+                    + _statueMarkers.Count + _mountMarkers.Count + _chestMarkers.Count + _techMarkers.Count
+                    + _farmlandMarkers.Count;
+                ModPerf.Note("OnGUI 慢 " + guiMs.ToString("0.0") + "ms：标记=" + markers
+                    + "（墙" + _wallMarkers.Count + "/塔" + _towerMarkers.Count + "）悬浮条="
+                    + (_hpBars.Count + _cropBars.Count) + " 菜单=" + isMenuOpen);
+            }
         }
 
         private float ToScreenX(float worldX)
@@ -2445,7 +2469,7 @@ namespace BetterKingdom
             if (Mathf.Abs(mousePos.x - sx) < 10f && mousePos.y >= 0f && mousePos.y <= frameH)
             {
                 const float labelW = 80f;
-                GUI.Label(new Rect(sx - labelW * 0.5f, frameH + 2f, labelW, LabelFontSize + 4f), "怪物", _styleLabel);
+                LabelCached(new Rect(sx - labelW * 0.5f, frameH + 2f, labelW, LabelFontSize + 4f), "怪物", _styleLabel);
             }
         }
 
@@ -2460,7 +2484,7 @@ namespace BetterKingdom
             if (Mathf.Abs(mousePos.x - sx) < 10f && mousePos.y >= 0f && mousePos.y <= frameH)
             {
                 const float labelW = 80f;
-                GUI.Label(new Rect(sx - labelW * 0.5f, frameH + 2f, labelW, LabelFontSize + 4f), "船", _styleLabel);
+                LabelCached(new Rect(sx - labelW * 0.5f, frameH + 2f, labelW, LabelFontSize + 4f), "船", _styleLabel);
             }
         }
 
@@ -2495,7 +2519,9 @@ namespace BetterKingdom
             if (Event.current.type == EventType.Repaint)
             {
                 anim = Mathf.MoveTowards(anim, hovered ? 1f : 0f, Time.unscaledDeltaTime * HoverAnimSpeed);
-                _hoverAnim[key] = anim;
+                // 归零且未悬停的键不再保留，避免玩家坐标每帧变化导致字典无限增长
+                if (anim <= 0.0001f && !hovered) _hoverAnim.Remove(key);
+                else _hoverAnim[key] = anim;
             }
 
             float radius = baseRadius * (1f + HoverGrowScale * anim);
@@ -2512,9 +2538,34 @@ namespace BetterKingdom
                 if (labelY < 0f) labelY = 0f;
                 Color prev = GUI.color;
                 GUI.color = new Color(1f, 1f, 1f, anim);
-                GUI.Label(new Rect(labelX, labelY, labelW, LabelFontSize + 4f), label, _styleLabel);
+                LabelCached(new Rect(labelX, labelY, labelW, LabelFontSize + 4f), label, _styleLabel);
                 GUI.color = prev;
             }
+        }
+
+        /// <summary>复用缓存的 GUIContent 绘制文本：只在文本实例变化时重新封送到 IL2CPP。</summary>
+        private void LabelCached(Rect rect, string text, GUIStyle style)
+        {
+            if (!ReferenceEquals(_labelContentText, text))
+            {
+                _labelContent.text = text;
+                _labelContentText = text;
+            }
+            GUI.Label(rect, _labelContent, style);
+        }
+
+        /// <summary>
+        /// 清理已经归零的悬停动画键。玩家标记的坐标每帧都在变，若只增不删，
+        /// 长时间游玩后字典会累积大量无效键（空间持续增长，GC 扫描时间也随之变长）。
+        /// </summary>
+        private void PruneHoverAnimIfNeeded()
+        {
+            if (_hoverAnim.Count <= 128 || Time.unscaledTime < _nextHoverPrune) return;
+            _nextHoverPrune = Time.unscaledTime + 5f;
+            _hoverRemove.Clear();
+            foreach (KeyValuePair<long, float> kv in _hoverAnim)
+                if (kv.Value <= 0.0001f) _hoverRemove.Add(kv.Key);
+            for (int i = 0; i < _hoverRemove.Count; i++) _hoverAnim.Remove(_hoverRemove[i]);
         }
 
         // ==================== 季节时钟（覆盖层左下角时间/季节显示） ====================

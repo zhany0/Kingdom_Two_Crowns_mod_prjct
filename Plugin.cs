@@ -1,3 +1,4 @@
+using System;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
@@ -22,7 +23,7 @@ namespace BetterKingdom
             FeatureBehaviour.InitIncrementalGc();
 
             var go = new GameObject("BetterKingdom.MapOverlay");
-            Object.DontDestroyOnLoad(go);
+            UnityEngine.Object.DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<MapOverlayBehaviour>();
             go.AddComponent<ModWindowBehaviour>();
@@ -30,34 +31,50 @@ namespace BetterKingdom
 
             // 应用 IMGUI 中文字体补丁（移植自 KingdomMod.DevTools，移植后可安全删除该插件）
             var harmony = new Harmony(PluginInfo.PLUGIN_GUID);
-            harmony.PatchAll(typeof(TextGeneratorValidatedSettingsPatch));
+            SafePatchAll(harmony, typeof(TextGeneratorValidatedSettingsPatch));
             // 模组窗口打开期间拦截游戏 ESC 暂停菜单
-            harmony.PatchAll(typeof(GameTryShowMenuPatch));
-            harmony.PatchAll(typeof(GameShowMenuIfInGamePatch));
+            SafePatchAll(harmony, typeof(GameTryShowMenuPatch));
+            SafePatchAll(harmony, typeof(GameShowMenuIfInGamePatch));
             // 模组窗口打开期间屏蔽玩家输入（移动/坐骑技能/支付等游戏内交互）
-            harmony.PatchAll(typeof(PlayerReceiveInputPatch));
+            SafePatchAll(harmony, typeof(PlayerReceiveInputPatch));
             // 游玩态补写光标显示（游戏 CursorSystem 会隐藏系统光标，MOD 需要其常显）
-            harmony.PatchAll(typeof(CursorSystemUpdatePatch));
+            SafePatchAll(harmony, typeof(CursorSystemUpdatePatch));
             // 功能实现相关补丁：摇铃立即上船、禁用守墙排队
-            harmony.PatchAll(typeof(EmbarkeeInstantBoardPatch));
+            SafePatchAll(harmony, typeof(EmbarkeeInstantBoardPatch));
             // 税官每日利息上限由原版 8 调整为 100
-            harmony.PatchAll(typeof(BankerInterestCapPatch));
+            SafePatchAll(harmony, typeof(BankerInterestCapPatch));
             // 摇铃选人窗口：付钱摇铃时拦截原生的召唤，先让玩家选择各职业带走人数
-            harmony.PatchAll(typeof(BoatSummoningBellPayPatch));
-            harmony.PatchAll(typeof(BoatSummonBellSelectPatch));
-            harmony.PatchAll(typeof(WallQueueArcherDistributionPatch));
-            harmony.PatchAll(typeof(WallQueueFreeArcherDistributionPatch));
-            harmony.PatchAll(typeof(WallQueueKnightRankPatch));
+            SafePatchAll(harmony, typeof(BoatSummoningBellPayPatch));
+            SafePatchAll(harmony, typeof(BoatSummonBellSelectPatch));
+            SafePatchAll(harmony, typeof(WallQueueArcherDistributionPatch));
+            SafePatchAll(harmony, typeof(WallQueueFreeArcherDistributionPatch));
+            SafePatchAll(harmony, typeof(WallQueueKnightRankPatch));
             // 骑士去拿铁剑（盔甲）途中不被“回城墙驻守”打断
-            harmony.PatchAll(typeof(KnightKeepArmorGrabPatch));
-            harmony.PatchAll(typeof(WorkerStationSideOnEnablePatch));
-            harmony.PatchAll(typeof(ChargeSquadPriorityPayPatch));
-            harmony.PatchAll(typeof(ChargeSquadPriorityCanChargePatch));
+            SafePatchAll(harmony, typeof(KnightKeepArmorGrabPatch));
+            SafePatchAll(harmony, typeof(WorkerStationSideOnEnablePatch));
+            SafePatchAll(harmony, typeof(ChargeSquadPriorityPayPatch));
+            SafePatchAll(harmony, typeof(ChargeSquadPriorityCanChargePatch));
             // 避怪强制：绕过原生 ShouldFlee 的“有活不避”闸门与 Scanner 固定 6 的探测半径限制
-            harmony.PatchAll(typeof(WorkerForceFleePatch));
-            harmony.PatchAll(typeof(ArcherForceFleePatch));
+            SafePatchAll(harmony, typeof(WorkerForceFleePatch));
+            SafePatchAll(harmony, typeof(ArcherForceFleePatch));
             // 回城驻守的工人进城后切回游戏原生 Shelter(1) 驻守（围墙内不再由 MOD 接管移动）
-            harmony.PatchAll(typeof(WorkerPausedNativeShelterPatch));
+            // 目标位于游戏编译器生成的闭包类中，类名编号随版本变化，必须运行时动态定位
+            WorkerPausedNativeShelterPatch.Apply(harmony);
+        }
+
+        /// <summary>
+        /// 逐个类型应用补丁：游戏更新后个别目标方法可能改名/改签名，单个补丁失败不应阻断整个插件加载。
+        /// </summary>
+        private static void SafePatchAll(Harmony harmony, Type patchType)
+        {
+            try
+            {
+                harmony.PatchAll(patchType);
+            }
+            catch (Exception e)
+            {
+                FeatureBehaviour.NotePatchFailure(patchType.Name, e);
+            }
         }
     }
 
