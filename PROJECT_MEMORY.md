@@ -1,5 +1,11 @@
 # BetterKingdom 项目记忆（AI 交接文档）
 
+<br />
+
+游戏更新后：
+  - 下载： https://builds.bepinex.dev/projects/bepinex_be （取最新 artifact，win_x64 IL2CPP）
+  - 覆盖游戏根目录：`winhttp.dll` 、`doorstop_config.ini` 、`.doorstop_version` 、`dotnet\` 、`BepInEx\core\`
+  - 保留 ：`BepInEx\config` 、`BepInEx\plugins` 、`BepInEx\interop`
 ## 1. 项目背景
 
 - 目标：为《王国：两位君主》(Kingdom Two Crowns) 编写 BepInEx 6 IL2CPP + Harmony 功能增强模组。
@@ -17,7 +23,7 @@
 | ------------------------ | ------------------------------------------------------------------------------ |
 | `Plugin.cs`              | 注册常驻组件、集中应用 Harmony 补丁、窗口输入拦截、光标补写、IMGUI 中文字体修复                                |
 | `MapOverlayBehaviour.cs` | 所有显示逻辑：地图覆盖层、标记、时间/季节推算、血条/作物条、悬停动画                                            |
-| `FeatureBehaviour.cs`    | 所有业务功能与对应补丁（钱袋/国库联动、守墙修正、摇铃上船）                                                         |
+| `FeatureBehaviour.cs`    | 所有业务功能与对应补丁（钱袋/国库联动、守墙修正、摇铃上船）                                                 |
 | `HotkeyBindings.cs`      | 快捷键解析、组合键捕获、配置读写、Rewired 运行时绑定                                                 |
 | `ModWindowBehaviour.cs`  | 设置窗口 UI 与开关状态，**不含具体业务逻辑**；开关变化后调用 `MapOverlayBehaviour.RequestHeavyRefresh()` |
 
@@ -34,15 +40,15 @@
 | ---------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | `Managers` | `SingletonMonoBehaviour<Managers>.Inst`、`.director`、`.world`、`.kingdom`、`.enemies` | 全局入口                                                     |
 | `Director` | `currentTime` (float, 0\~24 循环)                                                    | 一天内时刻，`secondsPerInGameHour=10`                          |
-| <br />     | `dayStart`≈5.0、`dayEnd`≈21.5                                                       | **白天区间**（`IsDaytime` = `dayStart < t < dayEnd`），清晨换日以此为准 |
-| <br />     | `TotalDaysInReign`                                                                 | 本岛统治累计天数；`ResetDayCount` 置 0/1                           |
-| <br />     | `CurrentDaysSinceFirstLandingThisReign` = TotalDaysInReign - 登陆日                   | 换岛不重置的累计天数                                               |
-| <br />     | `CurrentSeason`、`CurrentSeasonDay`、`startGameInAutumn`                             | 季节；`CurrentSeasonDay` 实际等于 TotalDaysInReign（不是季节内天数）     |
-| <br />     | `CurrentTimesOfDay`                                                                | 当前时段配置（见 3.3）                                            |
-| <br />     | `OnDayFlip`、`OnDayPhaseChange`、`SendDayPhaseChangeEvent`                           | 换日/时段切换事件                                                |
+|            | `dayStart`≈5.0、`dayEnd`≈21.5                                                       | **白天区间**（`IsDaytime` = `dayStart < t < dayEnd`），清晨换日以此为准 |
+|            | `TotalDaysInReign`                                                                 | 本岛统治累计天数；`ResetDayCount` 置 0/1                           |
+|            | `CurrentDaysSinceFirstLandingThisReign` = TotalDaysInReign - 登陆日                   | 换岛不重置的累计天数                                               |
+|            | `CurrentSeason`、`CurrentSeasonDay`、`startGameInAutumn`                             | 季节；`CurrentSeasonDay` 实际等于 TotalDaysInReign（不是季节内天数）     |
+|            | `CurrentTimesOfDay`                                                                | 当前时段配置（见 3.3）                                            |
+|            | `OnDayFlip`、`OnDayPhaseChange`、`SendDayPhaseChangeEvent`                           | 换日/时段切换事件                                                |
 | `World`    | `worldBounds`、`worldBoundsStrict`（`Sided<float>`）                                  | 地图左右边界，仅在 `OnLevelLoaded` 由 `Ground` 碰撞体计算一次，之后不变        |
-| <br />     | `teleporters`（`List<PayableTeleporter>`）、`teleporterRifts`                         | 自建传送门 / 传送裂缝                                             |
-| <br />     | `IsWithinBounds`、`IsWithinStrictBounds`                                            | 见第 4 节                                                   |
+|            | `teleporters`（`List<PayableTeleporter>`）、`teleporterRifts`                         | 自建传送门 / 传送裂缝                                             |
+|            | `IsWithinBounds`、`IsWithinStrictBounds`                                            | 见第 4 节                                                   |
 | `Kingdom`  | `playerOne`、`GetPlayer(i)`、`castle`、`banker`、`AllPortals`、`Walls`、`GetWalls...`    | 城堡/玩家/怪物传送门/城墙                                           |
 | `Sided<T>` | `.left`、`.right`                                                                   | 左右值对                                                     |
 
@@ -51,8 +57,8 @@
 | 类型                          | 成员                                           | 说明                                                    |
 | --------------------------- | -------------------------------------------- | ----------------------------------------------------- |
 | `PayableTeleporter`         | `linkedTo`                                   | **为空 = 普通传送门**（可任意地点传送）；**非空 = 双向传送门**（与另一端互指，只能定点穿梭） |
-| <br />                      | `createdByTeleportation`                     | true = 由传送后生成的裂缝建造（即“新传送门”）；false = 建在怪物传送门残骸上        |
-| <br />                      | `Pay()`、`Link()`、`OnUpgradeFrom()`、`Place()` | 花费/建链/升级等行为                                           |
+|                             | `createdByTeleportation`                     | true = 由传送后生成的裂缝建造（即“新传送门”）；false = 建在怪物传送门残骸上        |
+|                             | `Pay()`、`Link()`、`OnUpgradeFrom()`、`Place()` | 花费/建链/升级等行为                                           |
 | `TeleporterRift`            | `timeToLive`、`Place()`                       | 传送后目的地生成的“临时摧毁传送门”，可花金币建造                             |
 | `Portal` / `BombablePortal` | 怪物传送门 / 可炸洞窟                                 | 地图上原有红色“传送门”标记与“洞窟”标记来源                               |
 
@@ -83,7 +89,7 @@
    - 运行时更可靠的取法是 `World.GroundCollider`（**静态属性**，返回 `BoxCollider2D`），用 `ground.bounds.min.x / max.x` 得到关卡左右边界。
    - `world.worldBounds` 在部分场景可能读不到（开关地图标记时曾出现整图比例变化，即退化成了按标记估算），因此只作为第二来源。
    - **地图范围绝不能包含任何可开关的地图标记**（传送门/营地/宝箱等），否则开关选项会改变整图比例。
-   - **洞窟侧地面会延伸进悬崖内部**（洞窟 `BombablePortal` 距离该侧原始边界 64~100 单位，另一侧则几乎贴边，如岛3 右边界 210 而灯塔在 209.25），
+   - **洞窟侧地面会延伸进悬崖内部**（洞窟 `BombablePortal` 距离该侧原始边界 64\~100 单位，另一侧则几乎贴边，如岛3 右边界 210 而灯塔在 209.25），
      所以显示范围要在该侧按洞窟位置裁掉，否则那一侧留空明显。裁剪只做一次并缓存（洞窟被炸后不回弹）。
    - **洞窟坐标必须按关卡隔离**：换关卡（`TryGetWorldBounds` 检测到原始边界变化）时立即 `_caveX.Clear()` + `_caveRetryScans=0` + `_nextCaveScan=Time.unscaledTime`，
      否则会用上一岛的洞窟坐标裁剪新图——裁错侧会出现「洞窟标记在画面外/看不到洞窟」，或把悬崖侧空白保留下来。
@@ -106,17 +112,16 @@
    骑士是另一套机制：`Kingdom.RankKnights` 给同侧骑士依次写 `Knight.rank = 1..N`，`Knight.GetTargetPos` 站位 = 墙位 ∓ `rank`×`_distanceFromWall`（rank 从 1 起算，无单独最小间距），同一开关下把 `rank > 1` 的骑士归 1；骑士跟随士兵随骑士整体前移，无需单独处理。
    `Knight.ShouldGoToWall` 会比较当前位置与 `GetTargetPos()`，因此写回 `rank` 后骑士会自行重新走位，无需调用 `RankKnights()`。
    `Pikeman` 有独立的三格墙位（`Pikeman.Assign(Wall, readiness)`，站位含 `3-readiness`），不是长队；`Berserker` 只有固定 `distanceFromWall`，无排队序号。
-6. **避怪距离（工人/弓箭手）**：**不再写 `Worker.fleeRange`/`fleeRangeOutsideKingdom`/`Archer.fleeRange` 字段**（保持预制体原值 6）——游戏还用 fleeRange 计算驻守/避怪落点：`Worker.Behaviour` 里 `落点X = Kingdom.GetBorderSideIntact(侧) - Random.Range(fleeRange, fleeRange+3) × 侧向`（+3 是常量 [0x1830B0BC4]=3.0），原值 6 即站在城墙内侧 6~9 格；把动态值（墙内=0、贴墙=很小）写进去会让工人驻守位置贴到城墙上（“驻守位置距离城墙太近”的根因）。
+6. **避怪距离（工人/弓箭手）**：**不再写 `Worker.fleeRange`/`fleeRangeOutsideKingdom`/`Archer.fleeRange` 字段**（保持预制体原值 6）——游戏还用 fleeRange 计算驻守/避怪落点：`Worker.Behaviour` 里 `落点X = Kingdom.GetBorderSideIntact(侧) - Random.Range(fleeRange, fleeRange+3) × 侧向`（+3 是常量 \[0x1830B0BC4]=3.0），原值 6 即站在城墙内侧 6\~9 格；把动态值（墙内=0、贴墙=很小）写进去会让工人驻守位置贴到城墙上（“驻守位置距离城墙太近”的根因）。
    动态避怪阈值改由 `ComputeFleeRange`（`FleeRangeWallFactor`=1.2）**只在补丁内计算**：墙外 = 自身到该侧已完成城墙外沿的距离 ×1.2；墙内 = 0（有墙保护，不需要后撤）；该侧没有已完成城墙（还没建墙或全被摧毁）= 改按自身到主城（`kingdom.castle`）的距离 ×1.2，连主城都取不到才**兜底回退游戏原生距离 `InitialFleeRange`(6)**（与预制体 fleeRange 原值一致）。
    分侧以 `kingdom.castle` 的 x 为界（`AttackSideFromX`）；墙沿用 `_wallBounds`（`CollectWallBounds` 每 `SafetyBoundsScanInterval`(0.5s) 由 `RefreshWallBounds` 重建，`UnderConstruction` 的施工中城墙不参与，`TryGetOuterWallX` 取该侧最外墙沿），换岛时清空并立即重建。
    **MOD 已不再有“安全距离”（`SafeDistance`）那套派活/回城判据**（AssignJob / SetCurrentWork / 付费接活撤销 / ShouldShelter / 撤销排队工作 / 夜间重新分配等补丁与逻辑均已删除），工人避险完全交给游戏原生的 fleeRange 机制。
-   **原生避怪机制（2026-11-17 逆向结论，Cpp2IL dump 在 %TEMP%\flee_il_*.txt）**：判定入口 `Worker.ShouldFlee()`（状态机每 tick 调用）**实时读** `fleeRange`(+60)/`fleeRangeOutsideKingdom`(+64)，阈值按 `Kingdom.IsWithinWalls` 二选一，比较的是 **|this.x - enemy.x|（仅 X 轴）< 阈值** 即避怪；`Archer.ShouldFlee()` 实时读 `fleeRange`(+96)，已在 Flee 态时 sticky 返回真。
+   **原生避怪机制（2026-11-17 逆向结论，Cpp2IL dump 在 %TEMP%\flee\_il\_\*.txt）**：判定入口 `Worker.ShouldFlee()`（状态机每 tick 调用）**实时读** `fleeRange`(+60)/`fleeRangeOutsideKingdom`(+64)，阈值按 `Kingdom.IsWithinWalls` 二选一，比较的是 **|this.x - enemy.x|（仅 X 轴）< 阈值** 即避怪；`Archer.ShouldFlee()` 实时读 `fleeRange`(+96)，已在 Flee 态时 sticky 返回真。
    状态机 `Worker+<>c__DisplayClass111_0::<Behaviour>b__0` 优先级：Inert64>Grabbed32>Stationary2048>PlayerControl512>GoToEmbarkable1024>InFormation256>**Flee8**>GrabTool128>**Work2**>Shelter1>CheckForWork4——**Flee 优先于 Work**；离开 Work 的转移回调 `::<Behaviour>b__2` 会先 `ResetWorkState(true)`（`_currentWork` 搬回 `_queuedWork` 并 `Kingdom.ReassignWork`）再 `SetCurrentWork(null)`，所以让 ShouldFlee 返回真即可干净卸活，无需手动处理工作状态。
-   **两个原生坑（本次修复的原因）**：①`ShouldFlee` 开头有“**手上有活（`_currentWork`/`_queuedWork` 非空未完成）就返回 false**”的闸门——开工的工人敌人逼近也不避怪、继续朝工作点走（“避怪时先向工作地点跑”）；②敌人探测靠单位自带 `Scanner`（`Worker._enemyScanner`+176、`Archer._enemyScanner`+392），`Awake` 时用 `LayerMask("Enemies")` 构造，**前向探测半径是硬编码常量 6.0**、后向 `rangeBehind` 生成时读一次（Worker 读 fleeRangeOutsideKingdom、Archer 读 shootRange）——fleeRange 写得再大，超出 ~6 的敌人也探测不到（“避怪距离不对”）。
+   **两个原生坑（本次修复的原因）**：①`ShouldFlee` 开头有“**手上有活（`_currentWork`/`_queuedWork` 非空未完成）就返回 false**”的闸门——开工的工人敌人逼近也不避怪、继续朝工作点走（“避怪时先向工作地点跑”）；②敌人探测靠单位自带 `Scanner`（`Worker._enemyScanner`+176、`Archer._enemyScanner`+392），`Awake` 时用 `LayerMask("Enemies")` 构造，**前向探测半径是硬编码常量 6.0**、后向 `rangeBehind` 生成时读一次（Worker 读 fleeRangeOutsideKingdom、Archer 读 shootRange）——fleeRange 写得再大，超出 \~6 的敌人也探测不到（“避怪距离不对”）。
    **MOD 修法**：`RefreshFleeEnemies`（`FleeEnemyScanInterval` 0.3s，走重型槽位）用 `EnemyManager.AllEnemies` 自行扫描并缓存危险敌人 X（过滤 `IsDespawning`/`shouldRetreat`/`loot!=null`/已死/`QuestStructure`/`SerpentWeakPoint`；GreedGolem 继承 Workable 不是 Enemy，天然不在列表）；`WorkerForceFleePatch`/`ArcherForceFleePatch` 是 `ShouldFlee` 的 Postfix，用 `ForceFleeIfThreatened`（`ComputeFleeRange` 现算阈值 + 缓存表最近敌人 X 轴距离）强制返回真。热路径只做浮点比较，不遍历敌人。
-   **工人回城驻守（替代旧的 `_stickyFleeWorkers`）**：`_shelterWorkers`（键=实例 ID，值含 `Worker/Side/StationX/UsedWall/WorkPaused/HandedOver`）纳入**墙外**触发动态避怪的工人——有工作的 `WorkPaused=true`（`ResetWorkState` Prefix 只把 `_currentWork` 挪进 `_queuedWork`，不 CancelWork/Reassign），没工作的也统一驻守，避免原生 Flee 落点跑到另一侧。**已回城驻守的工人继续由本系统维持（`HandedOver` 后移动交原生）；除此之外不在补丁里写任何“墙内特殊分支”**：墙内时 `ComputeFleeRange` 返回 0，强制避怪自然不生效，`ShouldFlee` 的结果保持原生。**驻守侧=工人当前坐标所在侧**（不要用 `_targetSide`：与当前位置不一致时会一路跨到另一侧）。逐帧 `UpdateShelterWorkers` 在进城前把 Mover 目标钉在驻守点并用 `runSpeed`；**到达按城墙计算的驻守点、进入已完成城墙内侧、或该侧城墙被摧毁后（且 `_targetSide == 驻守侧`），置 `HandedOver` 把移动/站位完全交还游戏原生 `Flee/Shelter`（原生按 `GetBorderSideIntact` 重算落点，墙被打掉后仍继续避怪）；目标侧不一致的则退回主城参照继续由 MOD 控制，避免原生跨侧。MOD 只在敌人清零前继续强制 Flee 并保持工作暂停**；仅 `_targetSide == 驻守侧` 时才把状态选择器结果改成原生 `Shelter(1)`，否则走原生 Flee。驻守点：有已完成城墙=该侧外墙沿向内 6~9 格；没墙=以主城为参照留在本侧靠主城 6~9 格（不跨侧）；并钳制“不许向墙外移动”。**回城波** `ShouldJoinShelter`：取同侧驻守工人中最靠内的 X 为分界线（右=min、左=max），更靠外者立即回城。该侧敌人清零后移除状态，有工作的从 `_queuedWork` 恢复。`IsShelterWorker` 让驻守工人 `IsAvailable=false` 且 `RebalanceQueuedWork` 跳过，防止暂停工作被抢。**弓箭手（`_stickyFleeArchers`）**：**只排除箭塔守卫槽**（`IsTowerGuardSlot`：优先 `GuardSlot.useOccupyTowerDistance`，否则看 `parentSyncerRef.GetGO` 父级是否有 `Tower` 组件；结果按槽实例 ID 缓存、换岛清空），塔上弓箭手清粘滞并直接返回、完全原生，避免“在塔上跑在空中”；**城墙守卫槽弓手不排除，继续走 MOD 动态避怪**；离开箭塔变回普通弓箭手后自动恢复 MOD 干预。墙内 `ComputeFleeRange` 为 0 时强制与粘滞自然不生效；只有墙外（`fleeRange > 0`）才记录粘滞。
+   **工人回城驻守（替代旧的 `_stickyFleeWorkers`）**：`_shelterWorkers`（键=实例 ID，值含 `Worker/Side/StationX/UsedWall/WorkPaused/HandedOver`）纳入**墙外**触发动态避怪的工人——有工作的 `WorkPaused=true`（`ResetWorkState` Prefix 只把 `_currentWork` 挪进 `_queuedWork`，不 CancelWork/Reassign），没工作的也统一驻守，避免原生 Flee 落点跑到另一侧。**已回城驻守的工人继续由本系统维持（`HandedOver` 后移动交原生）；除此之外不在补丁里写任何“墙内特殊分支”**：墙内时 `ComputeFleeRange` 返回 0，强制避怪自然不生效，`ShouldFlee` 的结果保持原生。**驻守侧=工人当前坐标所在侧**（不要用 `_targetSide`：与当前位置不一致时会一路跨到另一侧）。逐帧 `UpdateShelterWorkers` 在进城前把 Mover 目标钉在驻守点并用 `runSpeed`；**到达按城墙计算的驻守点、进入已完成城墙内侧、或该侧城墙被摧毁后（且 `_targetSide == 驻守侧`），置 `HandedOver` 把移动/站位完全交还游戏原生 `Flee/Shelter`（原生按 `GetBorderSideIntact` 重算落点，墙被打掉后仍继续避怪）；目标侧不一致的则退回主城参照继续由 MOD 控制，避免原生跨侧。MOD 只在敌人清零前继续强制 Flee 并保持工作暂停**；仅 `_targetSide == 驻守侧` 时才把状态选择器结果改成原生 `Shelter(1)`，否则走原生 Flee。驻守点：有已完成城墙=该侧外墙沿向内 6\~9 格；没墙=以主城为参照留在本侧靠主城 6\~9 格（不跨侧）；并钳制“不许向墙外移动”。**回城波** `ShouldJoinShelter`：取同侧驻守工人中最靠内的 X 为分界线（右=min、左=max），更靠外者立即回城。该侧敌人清零后移除状态，有工作的从 `_queuedWork` 恢复。`IsShelterWorker` 让驻守工人 `IsAvailable=false` 且 `RebalanceQueuedWork` 跳过，防止暂停工作被抢。**弓箭手（`_stickyFleeArchers`）**：**只排除箭塔守卫槽**（`IsTowerGuardSlot`：优先 `GuardSlot.useOccupyTowerDistance`，否则看 `parentSyncerRef.GetGO` 父级是否有 `Tower` 组件；结果按槽实例 ID 缓存、换岛清空），塔上弓箭手清粘滞并直接返回、完全原生，避免“在塔上跑在空中”；**城墙守卫槽弓手不排除，继续走 MOD 动态避怪**；离开箭塔变回普通弓箭手后自动恢复 MOD 干预。墙内 `ComputeFleeRange` 为 0 时强制与粘滞自然不生效；只有墙外（`fleeRange > 0`）才记录粘滞。
    调试竖线已按用户要求**整体删除**（调试内容，代码不含调试线）。
-
 7. **钱袋与国库共通**：真实国库账本是 `Banker._stashedCoins`（存档走 `BankerData.stashedCoins`）；
    `Castle._currentCoinCount` 只是城堡金币堆的显示镜像（`SendStashCount`/`RecvStashCount` RPC 同步，`Castle.stash` + `stashHeight` 按数量画高度），**不参与存档**。
    因此国库未解锁（场景里没有 `Banker`）时整个联动必须关闭，否则溢出金币写进显示字段会丢失、取款还会凭空造币。判定入口：`_cachedBanker == null` 直接 return。
@@ -132,13 +137,13 @@
    **不要给 `Knight.set__shouldCharge` 打补丁**：`_shouldCharge` 在 IL2CPP 里是字段访问器，Harmony 报 “is a field accessor, it can't be patched” 并退回普通补丁方式，写坏访问器导致游戏闪退。同理不要在 Pay 之外主动调 `Knight.DoCharge()` 或批量写 `_shouldCharge` 干预状态机（曾引发闪退），只做“Pay 期间过滤 + 选人结果”。
    小队人数 = `Knight._archers` 的 `Count`（`numArchers`），上限 `_maxArchers`（prefab 值 4）；`_numAdditionalChargeFollowers` 是冲锋时招募狂战士的参数，不是人数依据。
 9. **周期刷新不能同帧叠加**：`FeatureBehaviour` 与 `MapOverlayBehaviour` 的各周期任务（进攻检测、缓存、墙体修正、洞窟/油桶/农田全场景扫描、中/重刷新）
-    共用同一个“本帧唯一重型槽位” `FeatureBehaviour.TryReserveHeavySlot()`（按 `Time.frameCount` 记账）：抢不到槽位的任务**不重置计时器**，顺延到后续帧。
-    槽位还要求相邻两个重型任务之间至少空出 `HeavySlotGapFrames`(1) 帧，把重活摊平到多帧，避免连续帧都压着重任务形成卡顿。
-    各任务周期都远大于一帧，因此不会饿死；安全检测放在 Update 最前，优先拿槽位。
-    `Awake` 里按不同相位初始化计时器（0/0.1/0.5/0.6/0.7s），避免首帧全部到期后连续多帧排队。每帧仍照常执行的任务只有 `UpdatePurseTreasuryLink`、`SyncWallQueueSwitch`、`EnsureTimeNotStuck`（都很轻且需要帧级/秒级精度）。
-    **总体节奏（2026-11 调优后）**：危险敌人扫描 0.3s（供 ShouldFlee 强制补丁查表）、城墙边界/避怪距离 0.5s、缓存 0.5s、禁用排队复钳 1s（分配补丁已即时复钳，这里只兜底）、就近改派 1s、墙体纠错 3s（墙体边界 5s 重建）。地图覆盖层：轻刷新 10Hz（玩家位置改成每帧单独读）、中频 0.15s（时间/季节/职业/金币/火油桶）、重刷新 3s、火油桶来源扫描 5s、农田 20s、民房 20s、城墙建造位 30s；驻守侧改派已改为事件驱动（传送门摧毁/工人启用/SetWorkerSide/换岛），无周期扫描；洞窟、城堡、坐骑、科技点、雕像、宝箱均按“本岛只采集一次”缓存（换岛由 `ResetIslandCaches` 清空）。
-    `RebalanceQueuedWork` 先筛一次空闲候选池（`_balanceIdleBuffer`/`_balanceIdleX`），内层只做浮点距离比较；原实现逐工作重复查询全部工人状态是 O(n²) 互操作，是卡顿来源之一。
-    `FixWallDefensePositions` 不再重复调用 `DisableWallQueueing`（避免与 1s 复钳重复劳动），墙体碰撞体只在 `WallBoundsScanInterval`(5s) 或换岛时重建。
+   共用同一个“本帧唯一重型槽位” `FeatureBehaviour.TryReserveHeavySlot()`（按 `Time.frameCount` 记账）：抢不到槽位的任务**不重置计时器**，顺延到后续帧。
+   槽位还要求相邻两个重型任务之间至少空出 `HeavySlotGapFrames`(1) 帧，把重活摊平到多帧，避免连续帧都压着重任务形成卡顿。
+   各任务周期都远大于一帧，因此不会饿死；安全检测放在 Update 最前，优先拿槽位。
+   `Awake` 里按不同相位初始化计时器（0/0.1/0.5/0.6/0.7s），避免首帧全部到期后连续多帧排队。每帧仍照常执行的任务只有 `UpdatePurseTreasuryLink`、`SyncWallQueueSwitch`、`EnsureTimeNotStuck`（都很轻且需要帧级/秒级精度）。
+   **总体节奏（2026-11 调优后）**：危险敌人扫描 0.3s（供 ShouldFlee 强制补丁查表）、城墙边界/避怪距离 0.5s、缓存 0.5s、禁用排队复钳 1s（分配补丁已即时复钳，这里只兜底）、就近改派 1s、墙体纠错 3s（墙体边界 5s 重建）。地图覆盖层：轻刷新 10Hz（玩家位置改成每帧单独读）、中频 0.15s（时间/季节/职业/金币/火油桶）、重刷新 3s、火油桶来源扫描 5s、农田 20s、民房 20s、城墙建造位 30s；驻守侧改派已改为事件驱动（传送门摧毁/工人启用/SetWorkerSide/换岛），无周期扫描；洞窟、城堡、坐骑、科技点、雕像、宝箱均按“本岛只采集一次”缓存（换岛由 `ResetIslandCaches` 清空）。
+   `RebalanceQueuedWork` 先筛一次空闲候选池（`_balanceIdleBuffer`/`_balanceIdleX`），内层只做浮点距离比较；原实现逐工作重复查询全部工人状态是 O(n²) 互操作，是卡顿来源之一。
+   `FixWallDefensePositions` 不再重复调用 `DisableWallQueueing`（避免与 1s 复钳重复劳动），墙体碰撞体只在 `WallBoundsScanInterval`(5s) 或换岛时重建。
 10. **玩家奔跑速度 +50%（功能设置页开关「玩家移动速度提升」）**：不再写死数值，按当前坐骑自身的奔跑速度动态提升到 150%。
     开关 `ModWindowBehaviour.BoostPlayerSpeed`（ConfigEntry `_cfgPlayerSpeed`，默认关）由 `FeatureBehaviour.SyncPlayerSpeedBoost` 在 `RefreshCaches`（2Hz）里执行：
     ①取 `player.steed.runSpeed` 作为基础值（已记录过则用 `_boostedSteeds` 里的原值，避免反复乘 1.5），目标值 = 基础值 × `PlayerRunSpeedBoostRatio`(1.5)；
@@ -180,11 +185,11 @@
     `PlayerReceiveInputPatch`（`Player.IControllable_ReceiveInput` Prefix）：MOD 窗口打开期间返回 false，屏蔽移动/坐骑技能/支付等全部玩家交互，关闭后自动恢复。
     `TextGeneratorValidatedSettingsPatch`（`TextGenerator.ValidatedSettings` Prefix）：IL2CPP 下 IMGUI 动态字体 `fontSize==0` 时无法生成顶点（中文空白），此时用字体默认字号兜底并重置 `fontStyle`。
 19. **「跑动时每秒一顿、近景/角色在地面上一同抖动、远景视差平滑」= 游戏自身在 235FPS 下的 GC 抖动，不是 MOD 功能引起的**（2026-11-21 实测结论）：
-    - 用户机器上游戏跑在 **~235 FPS**（平均帧 4.2ms，240Hz 显示器）。用临时帧耗时/托管堆探针（已删除）测得：**游戏 LateUpdate 阶段每帧分配 70~90KB**（74/78/86KB 三档），即 ≈18MB/s 垃圾 → **约每秒一次 GC → 每次停顿 13~17ms（240FPS 下等于冻结 3~4 帧）**；MOD 侧同期只有地图标记 6.4KB/帧 + 文本面板 1KB/帧。
+    - 用户机器上游戏跑在 **\~235 FPS**（平均帧 4.2ms，240Hz 显示器）。用临时帧耗时/托管堆探针（已删除）测得：**游戏 LateUpdate 阶段每帧分配 70\~90KB**（74/78/86KB 三档），即 ≈18MB/s 垃圾 → **约每秒一次 GC → 每次停顿 13\~17ms（240FPS 下等于冻结 3\~4 帧）**；MOD 侧同期只有地图标记 6.4KB/帧 + 文本面板 1KB/帧。
     - 现象解释：相机/世界内容是 1:1 随视角移动，所以顿一下看得出来；远景是 `Parallax2D` 视差层（`position = camX*(1-ratio)`，在 `Camera.onPreCull` 里按相机定位），只跟随 `ratio` 比例移动，同样的顿挫几乎看不到 → 「前景卡顿、背景不卡顿」。
     - **与「增加奔跑速度」无关**（用户关掉开关仍然卡），也与帧率平滑/相机跟随无关：`off = 玩家X - 相机X` 在整段跑动里只在 ±1.8 之间平滑变化（逐帧变化 ≤0.07），相机自身没有跳变。
     - 模组侧可做的只有「少产生自己的垃圾」：IMGUI 逐帧传 `string` 会做托管→IL2CPP 字符串封送，已改为缓存 `GUIContent`（`MapOverlayBehaviour.Content/SetContentText`，面板文本用固定实例按需改 `text`）。
-    - **限帧方案已实测否决（2026-11-21）**：写死 60FPS（`QualitySettings.vSyncCount=0` + `Application.targetFrameRate=60`）后用户反馈「每帧都在卡、不够流畅」——240Hz 屏上 60FPS 每帧世界要跳 ~3px（原生 235FPS 时约 0.7px/帧），观感远不如原生高帧率 + 每秒一次 GC 停顿。已回退，**不要再主动给游戏限帧**（也不要做成设置项）。若还要继续优化，方向只能是减少游戏自身每帧的分配（Update/LateUpdate 阶段 ~76KB/帧，来源未定位），不要动帧率。
+    - **限帧方案已实测否决（2026-11-21）**：写死 60FPS（`QualitySettings.vSyncCount=0` + `Application.targetFrameRate=60`）后用户反馈「每帧都在卡、不够流畅」——240Hz 屏上 60FPS 每帧世界要跳 \~3px（原生 235FPS 时约 0.7px/帧），观感远不如原生高帧率 + 每秒一次 GC 停顿。已回退，**不要再主动给游戏限帧**（也不要做成设置项）。若还要继续优化，方向只能是减少游戏自身每帧的分配（Update/LateUpdate 阶段 \~76KB/帧，来源未定位），不要动帧率。
 
 ## 5. 未知字段/方法怎么查（逆向工具链）
 
@@ -267,8 +272,8 @@ csproj 需引用：`Cpp2IL.Core`、`LibCpp2IL`、`AssetRipper.Primitives`、`Ass
 | 科技解锁点       | 蓝 `(0.3,0.55,1)`       |
 | 怪物竖线        | 深紫 `(0.55,0.15,0.75)`  |
 | **自建传送门**   | 偏蓝灰蓝 `(0.42,0.6,0.95)` |
-| **双向传送门连线** | 偏蓝偏亮 `(0.5,0.68,1)`   |
-| **港口**        | 青 `(0.2,0.85,0.9)`      |
+| **双向传送门连线** | 偏蓝偏亮 `(0.5,0.68,1)`    |
+| **港口**      | 青 `(0.2,0.85,0.9)`     |
 
 港口标记（显示设置「显示港口」）：位置只取出航点 `BoatSailPosition`（付钱上船/起航的触发点，即真正离岛出发的地方），
 不再取摇铃 `BoatSummoningBell` 或码头 `Wharf` 的坐标；用 `FindObjectsByType<BoatSailPosition>(FindObjectsInactive.Include, …)` 查找，
@@ -316,8 +321,8 @@ csproj 需引用：`Cpp2IL.Core`、`LibCpp2IL`、`AssetRipper.Primitives`、`Ass
 6. **墙体半宽不要做实例缓存**：城墙升级可能替换子物体上的碰撞体，而半宽参与守墙/避怪判定（游戏性关键路径），`GetComponentInChildren<Collider2D>()` 每 0.5s 十几面墙的开销远小于缓存不准的代价。
 7. 长时间存档下会累积的“还原用”字典要有上限：`_savedGuardDepth`（>2048 清空）、`_savedKnightRank`（>512 清空）；`_hoverAnim`（>512 清空）、`_contentCache`（>256 清空）同理。
 8. 新增周期任务必须沿用 `FeatureBehaviour.TryReserveHeavySlot()` 的“本帧唯一重型槽位”，并且只在对应显示开关打开时才算数据/画东西。
-9. **游戏本体那 76KB/帧 的构成（2026-11-21 Cpp2IL 静态扫描结论）**：全游戏只有 **371 个** `Update`/`LateUpdate`/`FixedUpdate` 方法，其中 36 个含对象/数组分配；76KB/帧 是**散在约 200 个组件里的每帧小分配**（Rewired 输入系统 5~7 处、`UnityEngine.UI.ScrollRect.LateUpdate` 4 处，以及 `InfoText`/`StateMachine`/`Ballista`/`Kingdom`/`Director`/`Portal`/`RollableOilBarrel`/`PositionSync`/`PopulationController` 等各 1~2 处）。→ **不能靠“任务错峰”解决**（错峰只能摊平尖峰，摊不开持续流）。
-10. **正确方向是 GC 错峰（已实现）**：运行时本身带增量回收（`GameAssembly.dll` 里有 `il2cpp_gc_collect_a_little` / `il2cpp_gc_set_mode` / `il2cpp_gc_is_incremental`）。`FeatureBehaviour.InitIncrementalGc` 在启动时把 `UnityEngine.Scripting.GarbageCollector.GCMode` 切到 `Manual`，`Update` 每帧调 `CollectIncremental(GcSliceNanoseconds=250000)` 推进 0.25ms 时间片，把一次 10~17ms 的整堆回收摊到几十帧。**看门狗**：超过 10 秒宽限期后若堆占用比启用时多 256MB，判定该运行时增量回收没真正推进，立即改回 `Mode.Enabled`（等价于从未启用），防止堆膨胀。改这块时不要删看门狗。
+9. **游戏本体那 76KB/帧 的构成（2026-11-21 Cpp2IL 静态扫描结论）**：全游戏只有 **371 个** `Update`/`LateUpdate`/`FixedUpdate` 方法，其中 36 个含对象/数组分配；76KB/帧 是**散在约 200 个组件里的每帧小分配**（Rewired 输入系统 5\~7 处、`UnityEngine.UI.ScrollRect.LateUpdate` 4 处，以及 `InfoText`/`StateMachine`/`Ballista`/`Kingdom`/`Director`/`Portal`/`RollableOilBarrel`/`PositionSync`/`PopulationController` 等各 1~2 处）。→ **不能靠“任务错峰”解决**（错峰只能摊平尖峰，摊不开持续流）。
+10. **正确方向是 GC 错峰（已实现）**：运行时本身带增量回收（`GameAssembly.dll` 里有 `il2cpp_gc_collect_a_little` / `il2cpp_gc_set_mode` / `il2cpp_gc_is_incremental`）。`FeatureBehaviour.InitIncrementalGc` 在启动时把 `UnityEngine.Scripting.GarbageCollector.GCMode` 切到 `Manual`，`Update` 每帧调 `CollectIncremental(GcSliceNanoseconds=250000)` 推进 0.25ms 时间片，把一次 10\~17ms 的整堆回收摊到几十帧。**看门狗**：超过 10 秒宽限期后若堆占用比启用时多 256MB，判定该运行时增量回收没真正推进，立即改回 `Mode.Enabled`（等价于从未启用），防止堆膨胀。改这块时不要删看门狗。
 11. **不要用 `Mover.SetGoal(x, speed)`**：它返回 `Wait`，每次调用都会在游戏里新建一个 Haglet/Wait 对象；只想设目标时用 `void SetGoalNoHaglet(x, speed)`（回城驻守的 SetGoal 已全部替换）。
 12. **IMGUI 只能用游戏构建里实际存在的那几个重载（血泪教训，2026-11-21）**：把纯色块从 `GUI.Box(rect, GUIContent.none, style)` 换成 `GUI.DrawTexture(rect, tex)`、把文本从 `GUI.Label(rect, string, style)` 换成 `GUI.Label(rect, GUIContent, style)` 后，`OnGUI` 每帧抛
     `System.NotSupportedException: Method unstripping failed`（Il2CppInterop 无法为被裁剪的原生方法生成实现），**整个覆盖层与所有新增显示全部消失**。BepInEx 日志里会有 `Exception in IL2CPP-to-Managed trampoline` + `at BetterKingdom.MapOverlayBehaviour.OnGUI()`。
